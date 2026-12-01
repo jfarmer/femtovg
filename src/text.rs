@@ -574,18 +574,23 @@ impl GlyphOutlineCache {
         let mut scale_context = scale_context.borrow_mut();
 
         if let Some(outline) = outlines.get(&id) {
+            let _span = tracing::info_span!(target: "alustin_startup", "femtovg.glyph_outline_hit").entered();
             return match outline {
                 GlyphOutline::Hinted(outline) => {
+                    let _raster = tracing::info_span!(target: "alustin_startup", "femtovg.glyph_render").entered();
                     Some(self.rasterize(outline, subpixel_x))
                 }
                 GlyphOutline::Render => {
                     let mut scaler = swash_scaler(&mut scale_context, font_ref, font_size, normalized_coords);
+                    let _raster = tracing::info_span!(target: "alustin_startup", "femtovg.glyph_render").entered();
                     render_swash_sources(&mut scaler, glyph_id, subpixel_x)
                 }
             };
         }
 
+        let _span = tracing::info_span!(target: "alustin_startup", "femtovg.glyph_outline_miss").entered();
         let mut scaler = swash_scaler(&mut scale_context, font_ref, font_size, normalized_coords);
+        let _raster = tracing::info_span!(target: "alustin_startup", "femtovg.glyph_render").entered();
         let mut outline = swash::scale::outline::Outline::new();
         if !scaler.has_color_outlines()
             && !scaler.has_color_bitmaps()
@@ -638,6 +643,7 @@ fn swash_scaler<'a>(
     font_size: f32,
     normalized_coords: &[i16],
 ) -> swash::scale::Scaler<'a> {
+    let _span = tracing::info_span!(target: "alustin_startup", "femtovg.glyph_scaler_build").entered();
     scale_context
         .builder(font_ref)
         .size(font_size)
@@ -994,6 +1000,7 @@ impl GlyphAtlas {
         use swash::scale::{Render, Source, StrikeWith};
         use swash::zeno::Format;
 
+        let _span = tracing::info_span!(target: "alustin_startup", "femtovg.glyph_cache_miss").entered();
         let font_ref = match font.swash_font_ref() {
             Some(f) => f,
             None => return Ok(None),
@@ -1008,6 +1015,7 @@ impl GlyphAtlas {
         };
 
         let image = {
+            let _span = tracing::info_span!(target: "alustin_startup", "femtovg.glyph_rasterize").entered();
             if raster_size == font_size {
                 self.glyph_outlines.render(
                     &self.swash_scale_context,
@@ -1144,6 +1152,7 @@ impl GlyphAtlas {
         let target_x = dst_x + GLYPH_MARGIN as usize;
         let target_y = dst_y + GLYPH_MARGIN as usize;
 
+        let _upload = tracing::info_span!(target: "alustin_startup", "femtovg.glyph_upload").entered();
         let img = imgref::Img::new(&pixels[..], padded_width, padded_height);
         canvas.update_image(dst_image_id, crate::image::ImageSource::from(img), target_x, target_y)?;
 

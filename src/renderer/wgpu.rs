@@ -684,6 +684,7 @@ impl WGPURenderer {
 
     /// Creates a new renderer for the device.
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        let _span = tracing::info_span!(target: "alustin_startup", "femtovg.wgpu.setup").entered();
         let module = wgpu::ShaderModuleDescriptor {
             label: Some("femtovg"),
             source: wgpu::ShaderSource::Wgsl(
@@ -695,7 +696,9 @@ impl WGPURenderer {
                 .into(),
             ),
         };
+        let shader = tracing::info_span!(target: "alustin_startup", "femtovg.wgpu.shader_module").entered();
         let shader_module = device.create_shader_module(module);
+        drop(shader);
         let viewport_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Bind Group Layout for Viewport uniform"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -724,6 +727,7 @@ impl WGPURenderer {
     /// Creates frame resources around an existing shader and pipeline cache.
     /// The device and layouts are taken from the cache, so they cannot be mismatched.
     fn from_pipeline_cache(cache: WGPUPipelineCache) -> Self {
+        let _span = tracing::info_span!(target: "alustin_startup", "femtovg.wgpu.install_cache").entered();
         let WGPUPipelineCache {
             device,
             queue,
@@ -1224,10 +1228,12 @@ impl Renderer for WGPURenderer {
         verts: &[super::Vertex],
         commands: Vec<super::Command>,
     ) -> Self::CommandBuffer {
+        let _span = tracing::info_span!(target: "alustin_startup", "femtovg.wgpu.encode").entered();
         if commands.is_empty() {
             return None;
         }
         self.flush_count += 1;
+        let prepare_span = tracing::info_span!(target: "alustin_startup", "femtovg.wgpu.prepare_frame").entered();
 
         // The bind groups recorded below hold this buffer, so it cannot grow mid-frame.
         let needed_slots = commands.len() as u64 * UNIFORM_SLOTS_PER_COMMAND;
@@ -1361,6 +1367,8 @@ impl Renderer for WGPURenderer {
             self.flush_count,
         );
 
+        drop(prepare_span);
+        let commands_span = tracing::info_span!(target: "alustin_startup", "femtovg.wgpu.commands").entered();
         let mut current_render_target = RenderTarget::Screen;
         // Whether the last `StartBlur` drew.
         let mut sampled = false;
@@ -1553,7 +1561,10 @@ impl Renderer for WGPURenderer {
             }
         }
 
+        drop(commands_span);
+        let finish_span = tracing::info_span!(target: "alustin_startup", "femtovg.wgpu.finish_frame").entered();
         let (command_buffer, slices) = render_pass_builder.finish();
+        drop(finish_span);
         self.last_frame_slices = slices;
 
         self.viewport_bind_groups.evict(self.flush_count);
@@ -1569,6 +1580,7 @@ impl Renderer for WGPURenderer {
     }
 
     fn alloc_image(&mut self, info: crate::ImageInfo) -> Result<Self::Image, crate::ErrorKind> {
+        let _span = tracing::info_span!(target: "alustin_startup", "femtovg.wgpu.texture_allocate").entered();
         Ok(Image {
             texture: Texture::Internal(self.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
@@ -1629,6 +1641,7 @@ impl Renderer for WGPURenderer {
         x: usize,
         y: usize,
     ) -> Result<(), crate::ErrorKind> {
+        let _span = tracing::info_span!(target: "alustin_startup", "femtovg.wgpu.texture_write").entered();
         use rgb::ComponentBytes;
 
         data.check_update(&image.info, x, y)?;
@@ -3005,6 +3018,7 @@ impl PipelineState {
         pipeline_layout: &wgpu::PipelineLayout,
         shader_module: &wgpu::ShaderModule,
     ) -> wgpu::RenderPipeline {
+        let _span = tracing::info_span!(target: "alustin_startup", "femtovg.wgpu.pipeline_create").entered();
         // Exhaustively bind the key so adding a field or leaving one unused here is a compile error.
         let Self {
             render_to_texture,
@@ -3174,6 +3188,7 @@ impl BindGroupState {
         sampler_cache: &RefCell<HashMap<crate::ImageFlags, wgpu::Sampler>>,
         uniform_buffer: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
+        let _span = tracing::info_span!(target: "alustin_startup", "femtovg.wgpu.bind_group").entered();
         let (main_texture_view, main_sampler) = match &self.image {
             MainTexture::Image(image) => RenderPassBuilder::create_binding_resource_and_sampler(
                 device,
