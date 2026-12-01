@@ -493,6 +493,35 @@ mod pipeline_eviction_tests {
     }
 }
 
+/// Shader and compiled pipelines together with their originating device and layouts.
+/// Unlike the renderer's frame state, this can be moved between native threads.
+#[derive(Debug)]
+pub struct WGPUPipelineCache {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    shader_module: wgpu::ShaderModule,
+    viewport_layout: wgpu::BindGroupLayout,
+    draw_layouts: [DrawLayout; 2],
+    pipelines: HashMap<PipelineState, CachedPipeline>,
+}
+
+impl WGPUPipelineCache {
+    /// Creates frame resources while retaining this cache's shader and pipelines.
+    pub fn into_renderer(self) -> WGPURenderer {
+        WGPURenderer::from_pipeline_cache(self)
+    }
+
+    /// The device that owns these pipelines.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// The queue used to prepare these pipelines.
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+}
+
 /// WGPU renderer.
 #[derive(Debug)]
 pub struct WGPURenderer {
@@ -666,7 +695,43 @@ impl WGPURenderer {
                 .into(),
             ),
         };
-        let shader_module = Rc::new(device.create_shader_module(module));
+        let shader_module = device.create_shader_module(module);
+        let viewport_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Bind Group Layout for Viewport uniform"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let draw_layouts = [false, true].map(|mask| DrawLayout::new(&device, &viewport_bind_group_layout, mask));
+        Self::from_pipeline_cache(WGPUPipelineCache {
+            device,
+            queue,
+            shader_module,
+            viewport_layout: viewport_bind_group_layout,
+            draw_layouts,
+            pipelines: HashMap::new(),
+        })
+    }
+
+    /// Creates frame resources around an existing shader and pipeline cache.
+    /// The device and layouts are taken from the cache, so they cannot be mismatched.
+    fn from_pipeline_cache(cache: WGPUPipelineCache) -> Self {
+        let WGPUPipelineCache {
+            device,
+            queue,
+            shader_module,
+            viewport_layout,
+            draw_layouts,
+            pipelines,
+        } = cache;
 
         let texture_descriptor = wgpu::TextureDescriptor {
             size: wgpu::Extent3d::default(),
@@ -712,22 +777,6 @@ impl WGPURenderer {
             wgpu::Extent3d::default(),
         );
 
-        let viewport_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Bind Group Layout for Viewport uniform"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
-        let draw_layouts = [false, true].map(|mask| DrawLayout::new(&device, &viewport_bind_group_layout, mask));
-
         let fan_index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(FAN_INDEX_LABEL),
             size: MIN_VERTEX_BYTES,
@@ -741,7 +790,7 @@ impl WGPURenderer {
             device,
             queue,
 
-            shader_module,
+            shader_module: Rc::new(shader_module),
 
             screen_view: [0.0, 0.0],
 
@@ -754,15 +803,37 @@ impl WGPURenderer {
             fan_index_buffer,
             screen_stencil: TargetStencil::default(),
             stencil_buffer_for_textures: HashMap::new(),
-            viewport_bind_groups: ViewportBindGroups::new(viewport_bind_group_layout),
+            viewport_bind_groups: ViewportBindGroups::new(viewport_layout),
             draw_layouts,
-            pipeline_cache: Default::default(),
+            pipeline_cache: Rc::new(RefCell::new(pipelines)),
             slicing: None,
             last_frame_slices: Vec::new(),
             mipmaps: None,
             flush_count: 0,
             render_target_reader: RenderTargetReader::default(),
         }
+    }
+
+    /// Transfers the compiled pipelines while leaving frame resources with this renderer.
+    pub fn take_pipeline_cache(&mut self) -> WGPUPipelineCache {
+        WGPUPipelineCache {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            shader_module: self.shader_module.as_ref().clone(),
+            viewport_layout: self.viewport_bind_groups.layout.clone(),
+            draw_layouts: self.draw_layouts.clone(),
+            pipelines: std::mem::take(&mut *self.pipeline_cache.borrow_mut()),
+        }
+    }
+
+    /// Device used by this renderer.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// Queue used by this renderer.
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
     }
 
     /// Whether an upload to `image` waits for the next frame's command buffer
