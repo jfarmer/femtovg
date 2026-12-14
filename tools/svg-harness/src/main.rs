@@ -266,8 +266,8 @@ fn render(args: &Args) -> Result<(), String> {
     if args.stats {
         let mut timing = JsonLine::new();
         timing
-            .ms("encode_ms", time.encode.as_secs_f64() * 1e3)
-            .ms("wall_ms", time.wall.as_secs_f64() * 1e3);
+            .number("encode_ms", time.encode.as_secs_f64() * 1e3)
+            .number("wall_ms", time.wall.as_secs_f64() * 1e3);
         print_stats(&session, 1, timing, baseline);
     }
     Ok(())
@@ -293,15 +293,15 @@ fn time(args: &Args) -> Result<(), String> {
     let cpu = stats::rusage();
     let mut json = JsonLine::new();
     json.int("frames", args.frames as u64)
-        .ms("first_ms", first.wall.as_secs_f64() * 1e3)
+        .number("first_ms", first.wall.as_secs_f64() * 1e3)
         .object("encode", stats::summary(&encode))
         .object("wall", stats::summary(&wall))
-        .ms("user_s", cpu.user_s - cpu_before.user_s)
-        .ms("sys_s", cpu.sys_s - cpu_before.sys_s);
+        .number("user_s", cpu.user_s - cpu_before.user_s)
+        .number("sys_s", cpu.sys_s - cpu_before.sys_s);
     println!("{}", json.finish());
     if args.stats {
         let mut timing = JsonLine::new();
-        timing.ms("first_ms", first.wall.as_secs_f64() * 1e3);
+        timing.number("first_ms", first.wall.as_secs_f64() * 1e3);
         print_stats(&session, args.frames, timing, baseline);
     }
     Ok(())
@@ -373,7 +373,7 @@ fn soak(args: &Args) -> Result<(), String> {
                     .file_stem()
                     .map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
                 csv.push_str(&format!(
-                    "{pass},{short},{zoom},{:.3},{cpu_ms:.3},{},{},{},{},{},{},{passes},{command_buffers}\n",
+                    "{pass},{short},{zoom},{},{cpu_ms},{},{},{},{},{},{},{passes},{command_buffers}\n",
                     t.wall.as_secs_f64() * 1e3,
                     session.transient_bytes,
                     after.maxrss,
