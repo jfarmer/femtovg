@@ -182,19 +182,20 @@ def instr(a, b, framing, paths, repeats, lo, hi):
 
 
 def read_soak(path):
-    """Only the file name can contain commas, so split the numeric suffix from the right."""
+    """A file name may hold commas, so take the eleven numeric fields from the right."""
     with open(path) as csv:
-        header = csv.readline().strip().split(',')
         lines = csv.read().splitlines()
-    if not lines or header[:5] != ['pass', 'file', 'zoom', 'wall_ms', 'cpu_ms']:
-        raise ValueError(f'{path}: expected soak header and frames')
+    if len(lines) < 2:
+        raise ValueError(f'{path}: no soak observations')
+    header = lines[0].split(',')
+    if len(header) != 13 or header[:5] != ['pass', 'file', 'zoom', 'wall_ms', 'cpu_ms']:
+        raise ValueError(f'{path}: unexpected soak header')
     rows = []
-    for line in lines:
-        number, rest = line.split(',', 1)
-        fields = rest.rsplit(',', len(header) - 2)
-        if len(fields) != len(header) - 1:
+    for line in lines[1:]:
+        parts = line.split(',')
+        if len(parts) < len(header):
             raise ValueError(f'{path}: incomplete soak frame')
-        row = dict(zip(header, [number, *fields]))
+        row = dict(zip(header, [parts[0], ','.join(parts[1:-11])] + parts[-11:]))
         for name in ('cpu_ms', 'wall_ms'):
             row[name] = float(row[name])
             if not math.isfinite(row[name]) or row[name] < 0:

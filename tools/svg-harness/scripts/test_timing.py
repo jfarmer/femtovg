@@ -49,11 +49,13 @@ class TimingTests(unittest.TestCase):
             timing.comparison([])
 
     def test_soak_input(self):
-        header = 'pass,file,zoom,wall_ms,cpu_ms\n'
-        with patch('builtins.open', mock_open(read_data=header + '0,a,b,1,2,3')):
+        header = ('pass,file,zoom,wall_ms,cpu_ms,transient_bytes,maxrss,peak_footprint,peak_graphics,'
+                  'footprint_after,graphics_after,passes,command_buffers\n')
+        tail = ',0,1024,,,,,1,1'
+        with patch('builtins.open', mock_open(read_data=header + '0,a,b,1,2,3' + tail)):
             row, = timing.read_soak('soak.csv')
             self.assertEqual((row['file'], row['wall_ms'], row['cpu_ms']), ('a,b', 2, 3))
-        for line in ('', '0,a,1,2', '0,a,1,nan,3'):
+        for line in ('', '0,a,1,2', '0,a,1,nan,3' + tail, '0,a,1,2,-1' + tail):
             with patch('builtins.open', mock_open(read_data=header + line)), self.assertRaises(ValueError):
                 timing.read_soak('soak.csv')
 
