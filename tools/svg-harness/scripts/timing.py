@@ -17,7 +17,9 @@ soak     `svg-harness soak` of every file in LIST (one path per line; default: t
 
 Bold marks a change beyond 3 % whose spread stays on one side of zero, and memory changes of 10 % or more.
 """
-import json, os, platform, re, statistics, subprocess, sys
+import json, math, os, platform, re, statistics, subprocess, sys
+
+from typing import NamedTuple
 
 from common import (FRAMINGS, MAJOR_MEMORY_PCT, MAJOR_TIMING_PCT, OUT, bold, build_binary, build_info, cli, die,
                     framing_list, table)
@@ -45,13 +47,33 @@ def change_cells(ratios):
     return bold(f'{med:+.1f}', major), f'{lo:+.1f} .. {hi:+.1f}'
 
 
-def run_time(build, path, framing, frames):
-    r = subprocess.run([build_binary(build), 'time', *FRAMINGS[framing].args(), '--frames', str(frames), path],
-                       capture_output=True, text=True, timeout=3600)
+class Timing(NamedTuple):
+    wall_ms: float
+    encode_ms: float
+    cpu_ms: float
+    first_ms: float
+
+
+def checked_run(cmd, timeout=None):
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if r.returncode:
+        die(f'{cmd[0]} exited with {r.returncode}: {r.stderr.strip()[-300:]}')
+    return r
+
+
+def run_time(build, path, framing, frames) -> Timing:
+    r = checked_run([build_binary(build), 'time', *FRAMINGS[framing].args(), '--frames', str(frames), path], timeout=3600)
     try:
-        return json.loads(r.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        die(f'{build} time {path}: {r.stderr.strip()[-300:]}')
+        result = json.loads(r.stdout)
+        if result['frames'] != frames:
+            die(f'{build} time {path}: unexpected frame count')
+        sample = Timing(result['wall']['median_ms'], result['encode']['median_ms'],
+                        result['steady_cpu_ms'], result['first_ms'])
+        if not all(math.isfinite(x) and x >= 0 for x in sample):
+            die(f'{build} time {path}: invalid timing')
+        return sample
+    except (ValueError, KeyError, TypeError) as error:
+        die(f'{build} time {path}: invalid output ({error}). Rebuild both harness binaries.')
 
 
 def paired(a, b, opts, paths):
@@ -64,14 +86,14 @@ def paired(a, b, opts, paths):
         for i in range(pairs):
             for build in ((a, b) if i % 2 == 0 else (b, a)):
                 runs[build].append(run_time(build, f['path'], framing, frames))
-        get = lambda build, k: [r[k]['median_ms'] for r in runs[build]]
-        cpu = lambda build: [1e3 * (r['user_s'] + r['sys_s']) / r['frames'] for r in runs[build]]
+        cpu = lambda build: [r.cpu_ms for r in runs[build]]
         ratios = lambda xs, ys: [y / x for x, y in zip(xs, ys) if x > 0]
-        wa, wb, ea, eb = get(a, 'wall'), get(b, 'wall'), get(a, 'encode'), get(b, 'encode')
+        wa, wb = [r.wall_ms for r in runs[a]], [r.wall_ms for r in runs[b]]
+        ea, eb = [r.encode_ms for r in runs[a]], [r.encode_ms for r in runs[b]]
         rows.append((f['key'], f'{statistics.median(wa):.3f}', f'{statistics.median(wb):.3f}', *change_cells(ratios(wa, wb)),
                      f'{statistics.median(ea):.3f}', f'{statistics.median(eb):.3f}', *change_cells(ratios(ea, eb)),
                      *change_cells(ratios(cpu(a), cpu(b))),
-                     f'{statistics.median(r["first_ms"] for r in runs[a]):.1f} / {statistics.median(r["first_ms"] for r in runs[b]):.1f}'))
+                     f'{statistics.median(r.first_ms for r in runs[a]):.1f} / {statistics.median(r.first_ms for r in runs[b]):.1f}'))
     la, lb = build_info(a)['label'], build_info(b)['label']
     print(f'## {lb} against {la}: {pairs} pairs of {frames} frames at {framing}\n')
     print(table(['file', f'wall A (ms)', f'wall B (ms)', 'wall change (%)', 'wall spread (%)', 'encode A (ms)',
