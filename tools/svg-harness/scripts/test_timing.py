@@ -37,6 +37,12 @@ class TimingTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             timing.comparison([])
 
+    def test_percentiles_match_rust_summary(self):
+        self.assertEqual(timing.pctl([3, 1, 2], .5), 2)
+        self.assertEqual(timing.pctl([1, 2, 3, 4], .5), 2.5)
+        for q in (.95, .99):
+            self.assertEqual(timing.pctl(range(1, 101), q), int(100 * q))
+
     @patch('timing.build_binary', return_value='svg-harness')
     @patch('timing.subprocess.run')
     def test_cpu_excludes_startup_and_failed_runs_are_rejected(self, run, binary):

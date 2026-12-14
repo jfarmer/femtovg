@@ -124,7 +124,7 @@ A pixel differs when a channel is more than 20/255 off; a frame's metric is the 
 - Use `./timing.py base base FILE` as a control. Both arms run independently, even with identical names.
   A and B show separate medians. Change is the median of paired percentage changes and range is their
   minimum and maximum. A dash in a timing comparison means at least one measurement was unavailable or
-  nonpositive.
+  nonpositive. Soak compares paired pass medians for p50 and pooled nearest-rank values for p95 and p99.
 - `timing.py` alternates the builds and reports frame 1 apart from the steady state. It warns when the load
   average is high; background work shifts a median by a few percent. For small differences, `timing.py instr`
   counts instructions instead.

@@ -211,6 +211,13 @@ def read_soak(path):
     return rows
 
 
+def pctl(values, q):
+    """Match the Rust summary's median and nearest-rank upper percentiles."""
+    if q == 0.5:
+        return statistics.median(values)
+    return sorted(values)[math.ceil(q * len(values)) - 1]
+
+
 def soak(a, b, opts, rest):
     framing = framing_list([opts.get('framing', 'z1')])[0]
     os.makedirs(os.path.join(OUT, 'soak'), exist_ok=True)
@@ -241,10 +248,6 @@ def soak(a, b, opts, rest):
             die('empty or mismatched soak frames')
         data['A'].extend(left)
         data['B'].extend(right)
-
-    def pctl(values, q):
-        s = sorted(values)
-        return s[min(len(s) - 1, int(q * len(s)))]
 
     def col(build, name, scale=1.0):
         return [float(r[name]) / scale for r in data[build] if r.get(name) not in (None, '')]
