@@ -10,6 +10,10 @@ use crate::{
 
 use super::Verb;
 
+mod winding;
+
+type Side = (i32, u32, i32);
+
 bitflags! {
     #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct PointFlags: u8 {
@@ -307,7 +311,7 @@ pub struct PathCache {
     // a point just inside it, and its own orientation sign - what decides
     // whether it bounds a hole under either fill rule. Computed once per
     // cache (per transform), not per fill.
-    contour_sides: Option<Vec<(i32, u32, i32)>>,
+    contour_sides: Option<Vec<Side>>,
     // The square of the farthest a point between two chords was moved off the curve.
     straddle: f32,
     // The outline's mean width under a fill rule, once a fill has asked for it.
@@ -896,17 +900,17 @@ impl PathCache {
     /// the contour that owns the point inside out.
     fn ensure_contour_sides(&mut self) {
         if self.contours.len() > 1 && self.contour_sides.is_none() {
-            let boxes: Vec<_> = self.contours.iter().map(|c| c.bounds(&self.points)).collect();
-            // On small paths the direct scan costs less than building an index of the rays.
+            // Small paths usually cost less to scan directly than to index.
             self.contour_sides = Some(if self.contours.len() < 48 {
+                let boxes: Vec<_> = self.contours.iter().map(|c| c.bounds(&self.points)).collect();
                 self.direct_contour_sides(&boxes)
             } else {
-                self.indexed_contour_sides(&boxes)
+                self.indexed_contour_sides()
             });
         }
     }
 
-    fn direct_contour_sides(&self, boxes: &[Bounds]) -> Vec<(i32, u32, i32)> {
+    fn direct_contour_sides(&self, boxes: &[Bounds]) -> Vec<Side> {
         let n = self.contours.len();
         (0..n)
             .map(|i| {
@@ -932,101 +936,7 @@ impl PathCache {
             .collect()
     }
 
-    fn indexed_contour_sides(&self, boxes: &[Bounds]) -> Vec<(i32, u32, i32)> {
-        let mut sides = vec![(0, 0, 0); self.contours.len()];
-        let mut samples = Vec::with_capacity(self.contours.len());
-        for (i, contour) in self.contours.iter().enumerate() {
-            let points = &self.points[contour.point_range.clone()];
-            if points.len() < 3 {
-                continue;
-            }
-            let (a, b) = (points[0].pos, points[1].pos);
-            let (x, y) = ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
-            sides[i].2 = if Contour::polygon_area(points) > 0.0 { -1 } else { 1 };
-            if !x.is_nan() && !y.is_nan() {
-                samples.push((y, x, i));
-            }
-        }
-        let extent = Bounds::from_points(samples.iter().map(|&(y, x, _)| (x, y)));
-        let by_x = extent.maxx - extent.minx > extent.maxy - extent.miny;
-        if by_x {
-            for (y, x, _) in &mut samples {
-                std::mem::swap(y, x);
-            }
-        }
-        samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-
-        // If most boxes contain all ray origins, the spatial index cannot reject
-        // those pairs. Coincident origins can still share their winding test.
-        if samples.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1).count() > samples.len() / 2
-            && boxes
-                .iter()
-                .filter(|b| b.contains(extent.minx, extent.miny) && b.contains(extent.maxx, extent.maxy))
-                .count()
-                > boxes.len() / 2
-        {
-            return self.direct_contour_sides(boxes);
-        }
-
-        // Adjacent coastline or glyph edges usually occupy a narrow band. A ray
-        // outside a block's vertical extent cannot cross any of its edges.
-        const EDGES_PER_BLOCK: usize = 32;
-        let mut blocks = Vec::new();
-        for (j, contour) in self.contours.iter().enumerate() {
-            if contour.degenerate {
-                continue;
-            }
-            let b = &boxes[j];
-            let (lo, hi) = if by_x { (b.minx, b.maxx) } else { (b.miny, b.maxy) };
-            let start = samples.partition_point(|s| s.0 < lo);
-            let end = start + samples[start..].partition_point(|s| s.0 <= hi);
-            let points = &self.points[contour.point_range.clone()];
-            blocks.clear();
-            if points.len() > EDGES_PER_BLOCK {
-                let mut previous = points.last().unwrap();
-                for block in points.chunks(EDGES_PER_BLOCK) {
-                    let mut low = previous.pos.y;
-                    let mut high = low;
-                    for point in block {
-                        low = low.min(point.pos.y);
-                        high = high.max(point.pos.y);
-                    }
-                    blocks.push((low, high, previous, block));
-                    previous = block.last().unwrap();
-                }
-            }
-            for group in samples[start..end].chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
-                let (first, second, owner) = group[0];
-                let (x, y) = if by_x { (first, second) } else { (second, first) };
-                if !b.contains(x, y) || (group.len() == 1 && owner == j) {
-                    continue;
-                }
-                let (winding, crossings) = if blocks.is_empty() {
-                    Contour::crossings_at(contour.point_pairs(&self.points), x, y)
-                } else {
-                    let mut total = (0, 0);
-                    for &(low, high, previous, block) in &blocks {
-                        if low <= y && y < high {
-                            let edges = std::iter::once(previous).chain(block).zip(block);
-                            let (w, c) = Contour::crossings_at(edges, x, y);
-                            total.0 += w;
-                            total.1 += c;
-                        }
-                    }
-                    total
-                };
-                for &(_, _, i) in group {
-                    if i != j {
-                        sides[i].0 += winding;
-                        sides[i].1 += crossings;
-                    }
-                }
-            }
-        }
-        sides
-    }
-
-    fn is_hole((winding, crossings, own): (i32, u32, i32), fill_rule: FillRule) -> bool {
+    fn is_hole((winding, crossings, own): Side, fill_rule: FillRule) -> bool {
         match fill_rule {
             FillRule::NonZero => own != 0 && winding + own == 0,
             FillRule::EvenOdd => own != 0 && crossings % 2 == 1,
@@ -1648,6 +1558,94 @@ mod tests {
     }
 
     #[test]
+    fn winding_ranges_match_direct_scan_under_transforms() {
+        const SEED: u32 = 0x3ac1_4f27;
+        let mut state = SEED;
+        let mut coord = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state % 65) as f32 - 32.
+        };
+
+        for n in [15, 16, 17, 47, 48, 49, 64, 65, 127, 128, 129] {
+            let mut path = Path::new();
+            for i in 0..n {
+                // Interleave nested boxes with open walks straddling block boundaries.
+                if i % 3 != 0 {
+                    let r = 1. + coord().abs();
+                    path.rect(-r, -r, 2. * r, 2. * r);
+                } else {
+                    path.move_to(coord(), coord());
+                    for _ in 1..[31, 32, 33, 63, 64, 65][i / 3 % 6] {
+                        path.line_to(coord(), coord());
+                    }
+                }
+            }
+            for transform in [Transform2D::identity(), Transform2D::new(-2., 0.25, 0.5, 1.5, 0.5, -1.)] {
+                let cache = PathCache::new(path.verbs(), &transform, 0.25, 0.01);
+                let boxes: Vec<_> = cache.contours.iter().map(|c| c.bounds(&cache.points)).collect();
+                assert_eq!(
+                    cache.indexed_contour_sides(),
+                    cache.direct_contour_sides(&boxes),
+                    "seed={SEED:#x}, contours={n}, transform={transform:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn winding_ranges_match_direct_scan_at_extreme_coordinates() {
+        let mut path = Path::new();
+        for i in 0..64 {
+            let r = 1. + (i % 13) as f32;
+            path.rect(-r, -r, 2. * r, 2. * r);
+        }
+        let mut cache = PathCache::new(path.verbs(), &Transform2D::identity(), 0.25, 0.01);
+        // Change flattened points so the bounds check sees the exact adjacent f32 values.
+        for r in [1e18_f32.next_down(), 1e18, 1e18_f32.next_up(), 3e38, f32::INFINITY] {
+            let range = cache.contours[0].point_range.clone();
+            for (p, (x, y)) in cache.points[range].iter_mut().zip([(-r, -r), (-r, r), (r, r), (r, -r)]) {
+                p.pos = Position { x, y };
+            }
+            let boxes: Vec<_> = cache.contours.iter().map(|c| c.bounds(&cache.points)).collect();
+            assert_eq!(
+                cache.indexed_contour_sides(),
+                cache.direct_contour_sides(&boxes),
+                "extent={r}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_winding_sample_still_has_contributing_edges() {
+        let mut path = Path::new();
+        path.rect(-20., -20., 40., 40.);
+        path.move_to(-10., -10.);
+        path.line_to(-10., 10.);
+        path.line_to(10., 10.);
+        path.line_to(10., -10.);
+        path.close();
+        path.rect(-8., -8., 1., 1.);
+
+        // Repeated first-edge midpoints must still exclude exactly one owner.
+        let mut seed = 0x19826834u32;
+        for _ in 0..96 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let r = ((seed >> 28) + 1) as f32 * 0.25;
+            path.rect(-r, -r, 2. * r, 2. * r);
+        }
+        let mut cache = PathCache::new(path.verbs(), &Transform2D::identity(), 0.25, 0.01);
+        let first = cache.contours[1].point_range.start;
+        cache.points[first].pos.x = f32::NAN;
+        let boxes: Vec<_> = cache.contours.iter().map(|c| c.bounds(&cache.points)).collect();
+        let expected = cache.direct_contour_sides(&boxes);
+        assert_eq!(expected[1].1, 0);
+        assert_eq!(expected[2].1, 2);
+        assert_eq!(cache.indexed_contour_sides(), expected);
+    }
+
+    #[test]
     fn indexed_winding_matches_the_direct_scan() {
         let mut path = Path::new();
         // Mix distinct and coincident first-edge midpoints, reversed edges, touching
@@ -1675,7 +1673,7 @@ mod tests {
         path.close();
         let cache = PathCache::new(path.verbs(), &Transform2D::identity(), 0.25, 0.01);
         let boxes: Vec<_> = cache.contours.iter().map(|c| c.bounds(&cache.points)).collect();
-        assert_eq!(cache.indexed_contour_sides(&boxes), cache.direct_contour_sides(&boxes));
+        assert_eq!(cache.indexed_contour_sides(), cache.direct_contour_sides(&boxes));
     }
 
     fn pieces_flattening(path: &Path, transform: &Transform2D) -> usize {
