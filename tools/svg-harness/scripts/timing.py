@@ -215,11 +215,12 @@ def read_soak(path):
     return rows
 
 
-def pctl(values, q):
-    """Match the Rust summary's median and nearest-rank upper percentiles."""
-    if q == 0.5:
-        return statistics.median(values)
-    return sorted(values)[math.ceil(q * len(values)) - 1]
+def soak_percentiles(before, after):
+    """Match Rust's median and nearest-rank upper percentiles for each build."""
+    samples = np.stack((before, after), axis=1)
+    p50 = np.median(samples, axis=0)
+    p95, p99 = np.percentile(samples, [95, 99], axis=0, method='inverted_cdf')
+    return ('p50', p50), ('p95', p95), ('p99', p99)
 
 
 def soak(a, b, opts, rest):
@@ -264,8 +265,7 @@ def soak(a, b, opts, rest):
 
     rows = []
     for name, label in (('cpu_ms', 'CPU'), ('wall_ms', 'wall')):
-        for q, ql in ((0.5, 'p50'), (0.95, 'p95'), (0.99, 'p99')):
-            va, vb = pctl(col('A', name), q), pctl(col('B', name), q)
+        for ql, (va, vb) in soak_percentiles(col('A', name), col('B', name)):
             if ql == 'p50':
                 pairs = list(zip(pass_medians('A', name), pass_medians('B', name)))
                 cell, spread = change_cells(comparison(pairs))

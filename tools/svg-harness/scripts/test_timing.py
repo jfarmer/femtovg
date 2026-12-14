@@ -48,10 +48,12 @@ class TimingTests(unittest.TestCase):
             timing.comparison([])
 
     def test_percentiles_match_rust_summary(self):
-        self.assertEqual(timing.pctl([3, 1, 2], .5), 2)
-        self.assertEqual(timing.pctl([1, 2, 3, 4], .5), 2.5)
-        for q in (.95, .99):
-            self.assertEqual(timing.pctl(range(1, 101), q), int(100 * q))
+        odd = dict(timing.soak_percentiles([3, 1, 2], [7, 9, 8]))
+        np.testing.assert_array_equal(odd['p50'], [2, 8])
+        even = dict(timing.soak_percentiles(range(1, 101), range(200, 100, -1)))
+        np.testing.assert_array_equal(even['p50'], [50.5, 150.5])
+        np.testing.assert_array_equal(even['p95'], [95, 195])
+        np.testing.assert_array_equal(even['p99'], [99, 199])
 
     @patch('timing.build_binary', return_value='svg-harness')
     @patch('timing.subprocess.run')
