@@ -86,10 +86,10 @@ def comparison(pairs) -> Optional[Comparison]:
     if not np.isfinite(samples).all() or (samples <= 0).any():
         return None
     before, after = samples.T
-    with np.errstate(all='raise'):
+    with np.errstate(divide='raise', invalid='raise', over='raise'):
         changes = 100 * (after / before - 1)
-        a, b = np.median(samples, axis=0)
-        return Comparison(a, b, np.median(changes), changes.min(), changes.max())
+    a, b = np.median(samples, axis=0)
+    return Comparison(a, b, np.median(changes), changes.min(), changes.max())
 
 
 def change_cells(result: Optional[Comparison]):

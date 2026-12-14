@@ -38,6 +38,16 @@ class TimingTests(unittest.TestCase):
             with self.subTest(shape=invalid.shape), self.assertRaises(ValueError):
                 timing.comparison(invalid)
 
+    def test_square_input_keeps_builds_in_columns(self):
+        samples = np.array([[1, 4], [2, 8]])
+        self.assertEqual(timing.comparison(samples), timing.Comparison(1.5, 6, 300, 300, 300))
+
+    def test_ratio_respects_caller_underflow_policy(self):
+        with np.errstate(under='ignore'):
+            self.assertEqual(timing.comparison([(1e300, 1e-300)]).change_pct, -100)
+            with self.assertRaises(FloatingPointError):
+                timing.comparison([(1e-300, 1e300)])
+
     def test_unusable_measurement_invalidates_the_metric_in_either_arm(self):
         for bad in (None, 0, -1, math.inf, math.nan):
             for pair in ((bad, 1), (1, bad)):
