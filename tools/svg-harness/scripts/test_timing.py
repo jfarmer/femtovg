@@ -1,4 +1,5 @@
 import json
+import math
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -7,6 +8,35 @@ import timing
 
 
 class TimingTests(unittest.TestCase):
+    def test_same_binary_keeps_distinct_arms_and_reverses_execution(self):
+        calls = []
+
+        def measure(build, arm, i):
+            calls.append((build, arm, i))
+            return len(calls)
+
+        pairs = list(timing.paired_runs('base', 'base', 2, measure))
+        self.assertEqual(pairs, [(1, 2), (4, 3)])
+        self.assertEqual(calls, [('base', 'A', 0), ('base', 'B', 0), ('base', 'B', 1), ('base', 'A', 1)])
+
+    def test_change_is_median_of_paired_ratios(self):
+        pairs = [(10, 9), (100, 110), (1, 5)]
+        result = timing.comparison(pairs)
+        self.assertEqual(result.before, 10)
+        self.assertEqual(result.after, 9)
+        self.assertAlmostEqual(result.change_pct, 10)
+        self.assertEqual(timing.comparison_cells(result), ('10.0000', '9.0000', '+10.0', '-10.0 .. +400.0'))
+
+    def test_unusable_measurement_invalidates_the_metric_in_either_arm(self):
+        for bad in (None, 0, -1, math.inf, math.nan):
+            for pair in ((bad, 1), (1, bad)):
+                result = timing.comparison([(1, 2), pair])
+                self.assertIsNone(result)
+                self.assertEqual(timing.change_cells(result), ('-', '-'))
+                self.assertEqual(timing.comparison_cells(result), ('-',) * 4)
+        with self.assertRaises(SystemExit):
+            timing.comparison([])
+
     @patch('timing.build_binary', return_value='svg-harness')
     @patch('timing.subprocess.run')
     def test_cpu_excludes_startup_and_failed_runs_are_rejected(self, run, binary):
@@ -20,3 +50,16 @@ class TimingTests(unittest.TestCase):
         result.returncode = 1
         with self.assertRaises(SystemExit):
             timing.run_time('base', 'x', 'hd', 3)
+
+    @patch('timing.build_binary', return_value='svg-harness')
+    @patch('timing.checked_run')
+    def test_counters_preserve_missing_cycles(self, run, binary):
+        for system, instructions, cycles in [
+            ('Darwin', '123 instructions retired', '456 cycles elapsed'),
+            ('Linux', '123,,instructions', '456,,cycles'),
+        ]:
+            with self.subTest(system=system), patch('timing.platform.system', return_value=system):
+                run.return_value.stderr = instructions
+                self.assertEqual(timing.counters('base', 'x', 'hd', 3), timing.Counters(123, None))
+                run.return_value.stderr += '\n' + cycles
+                self.assertEqual(timing.counters('base', 'x', 'hd', 3), timing.Counters(123, 456))

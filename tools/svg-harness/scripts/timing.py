@@ -18,8 +18,7 @@ soak     `svg-harness soak` of every file in LIST (one path per line; default: t
 Bold marks a change beyond 3 % whose spread stays on one side of zero, and memory changes of 10 % or more.
 """
 import json, math, os, platform, re, statistics, subprocess, sys
-
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 from common import (FRAMINGS, MAJOR_MEMORY_PCT, MAJOR_TIMING_PCT, OUT, bold, build_binary, build_info, cli, die,
                     framing_list, table)
@@ -35,23 +34,63 @@ def warn_if_loaded():
               f'`timing.py instr`', file=sys.stderr)
 
 
-def change(ratios):
-    """(median change %, lowest %, highest %, major?)"""
-    pcts = [100 * (r - 1) for r in ratios]
-    med, lo, hi = statistics.median(pcts), min(pcts), max(pcts)
-    return med, lo, hi, abs(med) > MAJOR_TIMING_PCT and (lo > 0 or hi < 0)
-
-
-def change_cells(ratios):
-    med, lo, hi, major = change(ratios)
-    return bold(f'{med:+.1f}', major), f'{lo:+.1f} .. {hi:+.1f}'
-
-
 class Timing(NamedTuple):
     wall_ms: float
     encode_ms: float
     cpu_ms: float
     first_ms: float
+
+
+class Counters(NamedTuple):
+    instructions: int
+    cycles: Optional[int]
+
+
+class Comparison(NamedTuple):
+    before: float
+    after: float
+    change_pct: float
+    min_pct: float
+    max_pct: float
+
+
+def paired_runs(a, b, count, measure):
+    """Alternate execution order, yielding each complete pair in A, B order even for identical builds."""
+    if count < 1:
+        die('expected at least one run per build')
+    for i in range(count):
+        if i % 2:
+            right = measure(b, 'B', i)
+            left = measure(a, 'A', i)
+        else:
+            left = measure(a, 'A', i)
+            right = measure(b, 'B', i)
+        yield left, right
+
+
+def comparison(pairs) -> Optional[Comparison]:
+    if not pairs:
+        die('no observations')
+    # Keep the whole comparison unavailable if either arm lacks a usable measurement.
+    if any(x is None or not math.isfinite(x) or x <= 0 for pair in pairs for x in pair):
+        return None
+    a, b = zip(*pairs)
+    changes = [100 * (y / x - 1) for x, y in pairs]
+    return Comparison(statistics.median(a), statistics.median(b),
+                      statistics.median(changes), min(changes), max(changes))
+
+
+def change_cells(result: Optional[Comparison]):
+    if result is None:
+        return '-', '-'
+    major = abs(result.change_pct) > MAJOR_TIMING_PCT and (result.min_pct > 0 or result.max_pct < 0)
+    return bold(f'{result.change_pct:+.1f}', major), f'{result.min_pct:+.1f} .. {result.max_pct:+.1f}'
+
+
+def comparison_cells(result: Optional[Comparison]):
+    if result is None:
+        return '-', '-', '-', '-'
+    return f'{result.before:.4f}', f'{result.after:.4f}', *change_cells(result)
 
 
 def checked_run(cmd, timeout=None):
@@ -78,40 +117,43 @@ def run_time(build, path, framing, frames) -> Timing:
 
 def paired(a, b, opts, paths):
     pairs, frames = int(opts.get('pairs', 14)), int(opts.get('frames', 200))
+    if frames < 2:
+        die('expected at least two frames')
     framing = framing_list([opts.get('framing', 'hd')])[0]
     warn_if_loaded()
     rows = []
     for f in paths:
-        runs = {a: [], b: []}
-        for i in range(pairs):
-            for build in ((a, b) if i % 2 == 0 else (b, a)):
-                runs[build].append(run_time(build, f['path'], framing, frames))
-        cpu = lambda build: [r.cpu_ms for r in runs[build]]
-        ratios = lambda xs, ys: [y / x for x, y in zip(xs, ys) if x > 0]
-        wa, wb = [r.wall_ms for r in runs[a]], [r.wall_ms for r in runs[b]]
-        ea, eb = [r.encode_ms for r in runs[a]], [r.encode_ms for r in runs[b]]
-        rows.append((f['key'], f'{statistics.median(wa):.3f}', f'{statistics.median(wb):.3f}', *change_cells(ratios(wa, wb)),
-                     f'{statistics.median(ea):.3f}', f'{statistics.median(eb):.3f}', *change_cells(ratios(ea, eb)),
-                     *change_cells(ratios(cpu(a), cpu(b))),
-                     f'{statistics.median(r.first_ms for r in runs[a]):.1f} / {statistics.median(r.first_ms for r in runs[b]):.1f}'))
+        def measure(build, _arm, _i):
+            return run_time(build, f['path'], framing, frames)
+
+        runs = list(paired_runs(a, b, pairs, measure))
+        first_a, first_b = (statistics.median(t.first_ms for t in side) for side in zip(*runs))
+        wall = comparison([(x.wall_ms, y.wall_ms) for x, y in runs])
+        encode = comparison([(x.encode_ms, y.encode_ms) for x, y in runs])
+        cpu = comparison([(x.cpu_ms, y.cpu_ms) for x, y in runs])
+        rows.append((f['key'], *comparison_cells(wall), *comparison_cells(encode), *change_cells(cpu),
+                     f'{first_a:.1f} / {first_b:.1f}'))
     la, lb = build_info(a)['label'], build_info(b)['label']
     print(f'## {lb} against {la}: {pairs} pairs of {frames} frames at {framing}\n')
-    print(table(['file', f'wall A (ms)', f'wall B (ms)', 'wall change (%)', 'wall spread (%)', 'encode A (ms)',
-                 'encode B (ms)', 'encode change (%)', 'encode spread (%)', 'CPU change (%)', 'CPU spread (%)',
+    print(table(['file', 'wall A (ms)', 'wall B (ms)', 'wall change (%)', 'wall range (%)', 'encode A (ms)',
+                 'encode B (ms)', 'encode change (%)', 'encode range (%)', 'CPU change (%)', 'CPU range (%)',
                  'first frame A / B (ms)'], rows))
-    print(f'\nA = {la}, B = {lb}; medians over frames 2..{frames}, CPU = user + system time per frame.')
+    print(f'\nA = {la}, B = {lb}. Frames 2..{frames} contribute median wall and encode times and mean CPU time.')
+    print('A and B are separate medians. Change and range summarize paired B/A changes. '
+          'A dash indicates an unavailable measurement.')
 
 
-def counters(build, path, framing, frames):
+def counters(build, path, framing, frames) -> Counters:
     cmd = [build_binary(build), 'time', *FRAMINGS[framing].args(), '--frames', str(frames), path]
     if platform.system() == 'Darwin':
-        r = subprocess.run(['/usr/bin/time', '-l', *cmd], capture_output=True, text=True)
+        r = checked_run(['/usr/bin/time', '-l', *cmd])
         g = lambda name: int(re.search(r'(\d+)\s+' + name, r.stderr).group(1))
         try:
-            return g('instructions retired'), g('cycles elapsed')
+            cycles = g('cycles elapsed') if 'cycles elapsed' in r.stderr else None
+            return Counters(g('instructions retired'), cycles)
         except AttributeError:
             die(f'/usr/bin/time -l reported no instruction counts: {r.stderr.strip()[-300:]}')
-    r = subprocess.run(['perf', 'stat', '-x,', '-e', 'instructions,cycles', '--', *cmd], capture_output=True, text=True)
+    r = checked_run(['perf', 'stat', '-x,', '-e', 'instructions,cycles', '--', *cmd])
     found = {}
     for line in r.stderr.splitlines():
         parts = line.split(',')
@@ -119,38 +161,53 @@ def counters(build, path, framing, frames):
             found[parts[2].split(':')[0]] = int(parts[0])
     if 'instructions' not in found:
         die(f'perf stat reported no instruction counts: {r.stderr.strip()[-300:]}')
-    return found['instructions'], found.get('cycles', 0)
+    return Counters(found['instructions'], found.get('cycles'))
 
 
 def instr(a, b, opts, paths):
     lo, hi, repeats = int(opts.get('lo', 200)), int(opts.get('hi', 1200)), int(opts.get('repeats', 3))
     framing = framing_list([opts.get('framing', 'hd')])[0]
+    if not 2 <= lo < hi:
+        die('expected 2 <= lo < hi')
     rows = []
     for f in paths:
-        per = {a: [], b: []}
-        for i in range(repeats):
-            for build in ((a, b) if i % 2 == 0 else (b, a)):
-                (i0, c0), (i1, c1) = counters(build, f['path'], framing, lo), counters(build, f['path'], framing, hi)
-                per[build].append(((i1 - i0) / (hi - lo), (c1 - c0) / (hi - lo)))
-        med = lambda build, j: statistics.median(x[j] for x in per[build])
-        ri = [y[0] / x[0] for x, y in zip(per[a], per[b])]
-        rc = [y[1] / x[1] for x, y in zip(per[a], per[b]) if x[1]]
-        rows.append((f['key'], f'{med(a, 0) / 1e6:.3f}', f'{med(b, 0) / 1e6:.3f}', *change_cells(ri),
-                     f'{med(a, 1) / 1e6:.3f}', f'{med(b, 1) / 1e6:.3f}', *(change_cells(rc) if rc else ('-', '-'))))
+        def measure(build, _arm, _i):
+            short = counters(build, f['path'], framing, lo)
+            long = counters(build, f['path'], framing, hi)
+            cycles = None if short.cycles is None or long.cycles is None else long.cycles - short.cycles
+            return Counters(long.instructions - short.instructions, cycles)
+
+        def millions(count):
+            return count / (hi - lo) / 1e6 if count is not None else None
+
+        runs = list(paired_runs(a, b, repeats, measure))
+        instructions = comparison([(millions(x.instructions), millions(y.instructions)) for x, y in runs])
+        cycles = comparison([(millions(x.cycles), millions(y.cycles)) for x, y in runs])
+        rows.append((f['key'], *comparison_cells(instructions), *comparison_cells(cycles)))
     la, lb = build_info(a)['label'], build_info(b)['label']
     print(f'## {lb} against {la}: per frame, {hi} frames minus {lo}, {repeats} repeats at {framing}\n')
-    print(table(['file', 'instructions A (M)', 'instructions B (M)', 'change (%)', 'spread (%)', 'cycles A (M)',
-                 'cycles B (M)', 'cycles change (%)', 'cycles spread (%)'], rows))
+    print(table(['file', 'instructions A (M)', 'instructions B (M)', 'change (%)', 'range (%)', 'cycles A (M)',
+                 'cycles B (M)', 'cycles change (%)', 'cycles range (%)'], rows))
 
 
 def read_soak(path):
     """Soak CSV rows; a file name may hold commas, so the eleven numeric fields are taken from the right."""
-    lines = open(path).read().splitlines()
+    with open(path) as csv:
+        lines = csv.read().splitlines()
+    if len(lines) < 2:
+        die(f'{path}: no soak observations')
     header = lines[0].split(',')
     rows = []
     for line in lines[1:]:
         parts = line.split(',')
-        rows.append(dict(zip(header, [parts[0], ','.join(parts[1:-11])] + parts[-11:])))
+        if len(parts) < len(header):
+            die(f'{path}: incomplete soak frame')
+        row = dict(zip(header, [parts[0], ','.join(parts[1:-11])] + parts[-11:]))
+        for name in ('cpu_ms', 'wall_ms'):
+            value = float(row[name])
+            if not math.isfinite(value) or value < 0:
+                die(f'{path}: invalid {name}')
+        rows.append(row)
     return rows
 
 
@@ -168,15 +225,22 @@ def soak(a, b, opts, rest):
     warn_if_loaded()
     # Runs in the order A B B A ...: drift and background load fall on both builds alike.
     runs = int(opts.get('runs', 2))
-    data = {a: [], b: []}
-    for i in range(runs):
-        for build in ((a, b) if i % 2 == 0 else (b, a)):
-            out = os.path.join(OUT, 'soak', f'{build}.{i}.csv')
-            r = subprocess.run([build_binary(build), 'soak', *args, '--passes', opts.get('passes', '3'), '--zooms',
-                                opts.get('zooms', '1,2,4'), listing, out], capture_output=True, text=True)
-            if r.returncode != 0:
-                die(f'{build} soak: {r.stderr.strip()[-300:]}')
-            data[build] += [{**row, 'pass': f'{i}.{row["pass"]}'} for row in read_soak(out)]
+
+    def measure(build, arm, i):
+        out = os.path.join(OUT, 'soak', f'{build}.{arm}.{i}.csv')
+        checked_run([build_binary(build), 'soak', *args, '--passes', opts.get('passes', '3'), '--zooms',
+                     opts.get('zooms', '1,2,4'), listing, out])
+        return [{**row, 'pass': (i, int(row['pass']))} for row in read_soak(out)]
+
+    def keys(rows):
+        return [(r['pass'], r['file'], r['zoom']) for r in rows]
+
+    data = {'A': [], 'B': []}
+    for left, right in paired_runs(a, b, runs, measure):
+        if not left or keys(left) != keys(right):
+            die('empty or mismatched soak frames')
+        data['A'].extend(left)
+        data['B'].extend(right)
 
     def pctl(values, q):
         s = sorted(values)
@@ -194,25 +258,28 @@ def soak(a, b, opts, rest):
     rows = []
     for name, label in (('cpu_ms', 'CPU'), ('wall_ms', 'wall')):
         for q, ql in ((0.5, 'p50'), (0.95, 'p95'), (0.99, 'p99')):
-            va, vb = pctl(col(a, name), q), pctl(col(b, name), q)
+            va, vb = pctl(col('A', name), q), pctl(col('B', name), q)
             if ql == 'p50':
-                cell, spread = change_cells([y / x for x, y in zip(pass_medians(a, name), pass_medians(b, name)) if x])
+                pairs = list(zip(pass_medians('A', name), pass_medians('B', name)))
+                cell, spread = change_cells(comparison(pairs))
             else:
-                cell, spread = f'{100 * (vb / va - 1):+.1f}' if va else '-', '-'
+                cell, spread = f'{100 * (vb / va - 1):+.1f}' if va > 0 and vb > 0 else '-', '-'
             rows.append((f'{label} per frame {ql} (ms)', f'{va:.3f}', f'{vb:.3f}', cell, spread))
     for name, label in (('peak_footprint', 'peak footprint'), ('peak_graphics', 'peak graphics memory'),
                         ('maxrss', 'resident high-water mark'), ('footprint_after', 'held after the last frame')):
-        va, vb = col(a, name, MiB), col(b, name, MiB)
+        va, vb = col('A', name, MiB), col('B', name, MiB)
         if not va or not vb:
             continue
         if name == 'maxrss' and platform.system() != 'Darwin':
             va, vb = [v * 1024 for v in va], [v * 1024 for v in vb]  # KiB there
         xa, xb = (va[-1], vb[-1]) if name == 'footprint_after' else (max(va), max(vb))
-        ch = 100 * (xb / xa - 1) if xa else 0.0
+        if xa <= 0 or xb <= 0:
+            continue
+        ch = 100 * (xb / xa - 1)
         rows.append((f'{label} (MiB)', f'{xa:.1f}', f'{xb:.1f}', bold(f'{ch:+.1f}', abs(ch) >= MAJOR_MEMORY_PCT), '-'))
     la, lb = build_info(a)['label'], build_info(b)['label']
-    print(f'## Soak: {len(data[a])} frames per build over {runs} runs ({listing}), {la} -> {lb}\n')
-    print(table(['measure', 'A', 'B', 'change (%)', 'spread over runs and passes (%)'], rows))
+    print(f'## Soak: {len(data["A"])} frames per build over {runs} runs ({listing}), {la} -> {lb}\n')
+    print(table(['measure', 'A', 'B', 'change (%)', 'range over runs and passes (%)'], rows))
 
 
 def main():
