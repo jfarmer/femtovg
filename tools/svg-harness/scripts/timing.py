@@ -26,7 +26,7 @@ from common import (FRAMINGS, MAJOR_MEMORY_PCT, MAJOR_TIMING_PCT, OUT, bold, bui
                     framing_list, table)
 from corpus import resolve, select
 
-MiB = 1048576.0
+MiB = 1024 * 1024
 
 
 def warn_if_loaded():
@@ -212,6 +212,16 @@ def soak_percentiles(before, after):
     return ('p50', p50), ('p95', p95), ('p99', p99)
 
 
+def soak_memory(rows, name) -> Optional[float]:
+    """Peak over all frames or the final frame's footprint, in MiB."""
+    if name == 'footprint_after':
+        rows = rows[-1:]
+    if any(row.get(name) in (None, '') for row in rows):
+        return None
+    unit = 1024 if name == 'maxrss' and platform.system() != 'Darwin' else 1
+    return max(int(row[name]) for row in rows) * unit / MiB
+
+
 def soak(a, b, framing, rest, runs, opts):
     os.makedirs(os.path.join(OUT, 'soak'), exist_ok=True)
     if rest:
@@ -240,8 +250,8 @@ def soak(a, b, framing, rest, runs, opts):
         data['A'].extend(left)
         data['B'].extend(right)
 
-    def col(build, name, scale=1.0):
-        return [float(r[name]) / scale for r in data[build] if r.get(name) not in (None, '')]
+    def col(build, name):
+        return [r[name] for r in data[build]]
 
     def pass_medians(build, name):
         by = {}
@@ -260,16 +270,15 @@ def soak(a, b, framing, rest, runs, opts):
             rows.append((f'{label} per frame {ql} (ms)', f'{va:.3f}', f'{vb:.3f}', cell, spread))
     for name, label in (('peak_footprint', 'peak footprint'), ('peak_graphics', 'peak graphics memory'),
                         ('maxrss', 'resident high-water mark'), ('footprint_after', 'held after the last frame')):
-        va, vb = col('A', name, MiB), col('B', name, MiB)
-        if not va or not vb:
+        xa, xb = soak_memory(data['A'], name), soak_memory(data['B'], name)
+        if xa is None or xb is None:
+            rows.append((f'{label} (MiB)', '-', '-', '-', '-'))
             continue
-        if name == 'maxrss' and platform.system() != 'Darwin':
-            va, vb = [v * 1024 for v in va], [v * 1024 for v in vb]  # KiB there
-        xa, xb = (va[-1], vb[-1]) if name == 'footprint_after' else (max(va), max(vb))
-        if xa <= 0 or xb <= 0:
-            continue
-        ch = 100 * (xb / xa - 1)
-        rows.append((f'{label} (MiB)', f'{xa:.1f}', f'{xb:.1f}', bold(f'{ch:+.1f}', abs(ch) >= MAJOR_MEMORY_PCT), '-'))
+        change = '-'
+        if xa > 0:
+            ch = 100 * (xb / xa - 1)
+            change = bold(f'{ch:+.1f}', abs(ch) >= MAJOR_MEMORY_PCT)
+        rows.append((f'{label} (MiB)', f'{xa:.1f}', f'{xb:.1f}', change, '-'))
     la, lb = build_info(a)['label'], build_info(b)['label']
     print(f'## Soak: {len(data["A"])} frames per build over {runs} runs ({listing}), {la} -> {lb}\n')
     print(table(['measure', 'A', 'B', 'change (%)', 'range over runs and passes (%)'], rows))

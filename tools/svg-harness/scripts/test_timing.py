@@ -69,6 +69,15 @@ class TimingTests(unittest.TestCase):
             with patch('builtins.open', mock_open(read_data=header + line)), self.assertRaises(ValueError):
                 timing.read_soak('soak.csv')
 
+    def test_soak_memory_uses_the_requested_frames(self):
+        rows = [{'footprint_after': str(timing.MiB), 'peak_footprint': str(2 * timing.MiB)},
+                {'footprint_after': '', 'peak_footprint': ''}]
+        self.assertIsNone(timing.soak_memory(rows, 'footprint_after'))
+        self.assertIsNone(timing.soak_memory(rows, 'peak_footprint'))
+        self.assertEqual(timing.soak_memory(rows[::-1], 'footprint_after'), 1)
+        rows[-1]['peak_footprint'] = str(timing.MiB)
+        self.assertEqual(timing.soak_memory(rows, 'peak_footprint'), 2)
+
     def test_percentiles_match_rust_summary(self):
         odd = dict(timing.soak_percentiles([3, 1, 2], [7, 9, 8]))
         np.testing.assert_array_equal(odd['p50'], [2, 8])
