@@ -1,8 +1,9 @@
 import json
 import math
+import sys
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 import numpy as np
 
@@ -34,7 +35,7 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(timing.comparison(pairs), timing.Comparison(2, 4, 200, 0, 300))
         self.assertEqual(timing.comparison(pairs[:1]), timing.Comparison(1, 4, 300, 300, 300))
         for invalid in (pairs.T, pairs[:, 0], pairs[:, :1], pairs[:, :, None]):
-            with self.subTest(shape=invalid.shape), self.assertRaises(SystemExit):
+            with self.subTest(shape=invalid.shape), self.assertRaises(ValueError):
                 timing.comparison(invalid)
 
     def test_unusable_measurement_invalidates_the_metric_in_either_arm(self):
@@ -44,8 +45,17 @@ class TimingTests(unittest.TestCase):
                 self.assertIsNone(result)
                 self.assertEqual(timing.change_cells(result), ('-', '-'))
                 self.assertEqual(timing.comparison_cells(result), ('-',) * 4)
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(ValueError):
             timing.comparison([])
+
+    def test_soak_input(self):
+        header = 'pass,file,zoom,wall_ms,cpu_ms\n'
+        with patch('builtins.open', mock_open(read_data=header + '0,a,b,1,2,3')):
+            row, = timing.read_soak('soak.csv')
+            self.assertEqual((row['file'], row['wall_ms'], row['cpu_ms']), ('a,b', 2, 3))
+        for line in ('', '0,a,1,2', '0,a,1,nan,3'):
+            with patch('builtins.open', mock_open(read_data=header + line)), self.assertRaises(ValueError):
+                timing.read_soak('soak.csv')
 
     def test_percentiles_match_rust_summary(self):
         odd = dict(timing.soak_percentiles([3, 1, 2], [7, 9, 8]))
@@ -57,17 +67,26 @@ class TimingTests(unittest.TestCase):
 
     @patch('timing.build_binary', return_value='svg-harness')
     @patch('timing.subprocess.run')
-    def test_cpu_excludes_startup_and_failed_runs_are_rejected(self, run, binary):
+    def test_cpu_excludes_startup(self, run, binary):
         data = dict(frames=3, wall=dict(median_ms=1), encode=dict(median_ms=.5),
                     first_ms=1000, user_s=1.5, sys_s=.25, steady_cpu_ms=.125)
         result = subprocess.CompletedProcess([], 0, json.dumps(data), '')
         run.return_value = result
         self.assertEqual(timing.run_time('base', 'x', 'hd', 3).cpu_ms, .125)
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(ValueError):
             timing.run_time('base', 'x', 'hd', 4)
-        result.returncode = 1
-        with self.assertRaises(SystemExit):
-            timing.run_time('base', 'x', 'hd', 3)
+
+    def test_failed_command_preserves_diagnostic(self):
+        cmd = [sys.executable, '-c', 'raise SystemExit("bad input")']
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            timing.checked_run(cmd)
+        self.assertIn('bad input', error.exception.stderr)
+
+    def test_invalid_counts_fail_before_running_either_build(self):
+        for mode, option in [([], 'pairs'), (['instr'], 'repeats'), (['soak'], 'runs')]:
+            with patch.object(sys, 'argv', ['timing.py', *mode, 'a', 'b', 'x', f'{option}=0']):
+                with self.assertRaisesRegex(ValueError, option):
+                    timing.main()
 
     @patch('timing.build_binary', return_value='svg-harness')
     @patch('timing.checked_run')

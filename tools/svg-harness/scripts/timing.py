@@ -42,6 +42,16 @@ class Timing(NamedTuple):
     cpu_ms: float
     first_ms: float
 
+    @classmethod
+    def from_json(cls, output, frames):
+        data = json.loads(output)
+        if data['frames'] != frames:
+            raise ValueError('unexpected frame count')
+        timing = cls(data['wall']['median_ms'], data['encode']['median_ms'], data['steady_cpu_ms'], data['first_ms'])
+        if not all(math.isfinite(x) and x >= 0 for x in timing):
+            raise ValueError('invalid timing')
+        return timing
+
 
 class Counters(NamedTuple):
     instructions: int
@@ -58,8 +68,6 @@ class Comparison(NamedTuple):
 
 def paired_runs(a, b, count, measure):
     """Alternate execution order, yielding each complete pair in A, B order even for identical builds."""
-    if count < 1:
-        die('expected at least one run per build')
     for i in range(count):
         if i % 2:
             right = measure(b, 'B', i)
@@ -73,7 +81,7 @@ def paired_runs(a, b, count, measure):
 def comparison(pairs) -> Optional[Comparison]:
     samples = np.asarray(pairs, dtype=np.float64)
     if samples.ndim != 2 or samples.shape[1] != 2 or len(samples) == 0:
-        die('expected one (before, after) row per pair')
+        raise ValueError('expected one (before, after) row per pair')
     # A missing counter becomes NaN. Keep both arms unavailable for this metric.
     if not np.isfinite(samples).all() or (samples <= 0).any():
         return None
@@ -98,32 +106,18 @@ def comparison_cells(result: Optional[Comparison]):
 
 
 def checked_run(cmd, timeout=None):
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    if r.returncode:
-        die(f'{cmd[0]} exited with {r.returncode}: {r.stderr.strip()[-300:]}')
-    return r
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True)
 
 
 def run_time(build, path, framing, frames) -> Timing:
     r = checked_run([build_binary(build), 'time', *FRAMINGS[framing].args(), '--frames', str(frames), path], timeout=3600)
     try:
-        result = json.loads(r.stdout)
-        if result['frames'] != frames:
-            die(f'{build} time {path}: unexpected frame count')
-        sample = Timing(result['wall']['median_ms'], result['encode']['median_ms'],
-                        result['steady_cpu_ms'], result['first_ms'])
-        if not all(math.isfinite(x) and x >= 0 for x in sample):
-            die(f'{build} time {path}: invalid timing')
-        return sample
+        return Timing.from_json(r.stdout, frames)
     except (ValueError, KeyError, TypeError) as error:
-        die(f'{build} time {path}: invalid output ({error}). Rebuild both harness binaries.')
+        raise ValueError(f'{build} time {path}: invalid output ({error})') from error
 
 
-def paired(a, b, opts, paths):
-    pairs, frames = int(opts.get('pairs', 14)), int(opts.get('frames', 200))
-    if frames < 2:
-        die('expected at least two frames')
-    framing = framing_list([opts.get('framing', 'hd')])[0]
+def paired(a, b, framing, paths, pairs, frames):
     warn_if_loaded()
     rows = []
     for f in paths:
@@ -151,28 +145,21 @@ def counters(build, path, framing, frames) -> Counters:
     cmd = [build_binary(build), 'time', *FRAMINGS[framing].args(), '--frames', str(frames), path]
     if platform.system() == 'Darwin':
         r = checked_run(['/usr/bin/time', '-l', *cmd])
-        g = lambda name: int(re.search(r'(\d+)\s+' + name, r.stderr).group(1))
-        try:
-            cycles = g('cycles elapsed') if 'cycles elapsed' in r.stderr else None
-            return Counters(g('instructions retired'), cycles)
-        except AttributeError:
-            die(f'/usr/bin/time -l reported no instruction counts: {r.stderr.strip()[-300:]}')
-    r = checked_run(['perf', 'stat', '-x,', '-e', 'instructions,cycles', '--', *cmd])
-    found = {}
-    for line in r.stderr.splitlines():
-        parts = line.split(',')
-        if len(parts) > 2 and parts[0].strip().isdigit():
-            found[parts[2].split(':')[0]] = int(parts[0])
+        counts = re.findall(r'(\d+)\s+(instructions retired|cycles elapsed)', r.stderr)
+        found = {name.split()[0]: int(value) for value, name in counts}
+    else:
+        r = checked_run(['perf', 'stat', '-x,', '-e', 'instructions,cycles', '--', *cmd])
+        found = {}
+        for line in r.stderr.splitlines():
+            parts = line.split(',')
+            if len(parts) > 2 and parts[0].strip().isdigit():
+                found[parts[2].split(':')[0]] = int(parts[0])
     if 'instructions' not in found:
-        die(f'perf stat reported no instruction counts: {r.stderr.strip()[-300:]}')
+        raise ValueError(f'no instruction counts for {build} on {path}: {r.stderr.strip()[-300:]}')
     return Counters(found['instructions'], found.get('cycles'))
 
 
-def instr(a, b, opts, paths):
-    lo, hi, repeats = int(opts.get('lo', 200)), int(opts.get('hi', 1200)), int(opts.get('repeats', 3))
-    framing = framing_list([opts.get('framing', 'hd')])[0]
-    if not 2 <= lo < hi:
-        die('expected 2 <= lo < hi')
+def instr(a, b, framing, paths, repeats, lo, hi):
     rows = []
     for f in paths:
         def measure(build, _arm, _i):
@@ -195,22 +182,23 @@ def instr(a, b, opts, paths):
 
 
 def read_soak(path):
-    """Soak CSV rows; a file name may hold commas, so the eleven numeric fields are taken from the right."""
+    """Only the file name can contain commas, so split the numeric suffix from the right."""
     with open(path) as csv:
+        header = csv.readline().strip().split(',')
         lines = csv.read().splitlines()
-    if len(lines) < 2:
-        die(f'{path}: no soak observations')
-    header = lines[0].split(',')
+    if not lines or header[:5] != ['pass', 'file', 'zoom', 'wall_ms', 'cpu_ms']:
+        raise ValueError(f'{path}: expected soak header and frames')
     rows = []
-    for line in lines[1:]:
-        parts = line.split(',')
-        if len(parts) < len(header):
-            die(f'{path}: incomplete soak frame')
-        row = dict(zip(header, [parts[0], ','.join(parts[1:-11])] + parts[-11:]))
+    for line in lines:
+        number, rest = line.split(',', 1)
+        fields = rest.rsplit(',', len(header) - 2)
+        if len(fields) != len(header) - 1:
+            raise ValueError(f'{path}: incomplete soak frame')
+        row = dict(zip(header, [number, *fields]))
         for name in ('cpu_ms', 'wall_ms'):
-            value = float(row[name])
-            if not math.isfinite(value) or value < 0:
-                die(f'{path}: invalid {name}')
+            row[name] = float(row[name])
+            if not math.isfinite(row[name]) or row[name] < 0:
+                raise ValueError(f'{path}: invalid {name}')
         rows.append(row)
     return rows
 
@@ -223,8 +211,7 @@ def soak_percentiles(before, after):
     return ('p50', p50), ('p95', p95), ('p99', p99)
 
 
-def soak(a, b, opts, rest):
-    framing = framing_list([opts.get('framing', 'z1')])[0]
+def soak(a, b, framing, rest, runs, opts):
     os.makedirs(os.path.join(OUT, 'soak'), exist_ok=True)
     if rest:
         listing = rest[0]
@@ -235,8 +222,6 @@ def soak(a, b, opts, rest):
     i = args.index('--zoom')
     del args[i:i + 2]
     warn_if_loaded()
-    # Runs in the order A B B A ...: drift and background load fall on both builds alike.
-    runs = int(opts.get('runs', 2))
 
     def measure(build, arm, i):
         out = os.path.join(OUT, 'soak', f'{build}.{arm}.{i}.csv')
@@ -249,8 +234,8 @@ def soak(a, b, opts, rest):
 
     data = {'A': [], 'B': []}
     for left, right in paired_runs(a, b, runs, measure):
-        if not left or keys(left) != keys(right):
-            die('empty or mismatched soak frames')
+        if keys(left) != keys(right):
+            raise ValueError('mismatched soak frames')
         data['A'].extend(left)
         data['B'].extend(right)
 
@@ -260,7 +245,7 @@ def soak(a, b, opts, rest):
     def pass_medians(build, name):
         by = {}
         for r in data[build]:
-            by.setdefault(r['pass'], []).append(float(r[name]))
+            by.setdefault(r['pass'], []).append(r[name])
         return [statistics.median(v) for _, v in sorted(by.items())]
 
     rows = []
@@ -294,16 +279,33 @@ def main():
     mode = argv[0] if argv and argv[0] in ('instr', 'soak') else 'paired'
     if mode != 'paired':
         argv = argv[1:]
-    options = {'paired': ('pairs', 'frames', 'framing'), 'instr': ('lo', 'hi', 'repeats', 'framing'),
-               'soak': ('passes', 'runs', 'zooms', 'framing', 'group', 'keys')}[mode]
-    pos, opts, _ = cli(__doc__, (2, 3) if mode == 'soak' else (3, None), options, argv=argv)
-    a, b, rest = pos[0], pos[1], pos[2:]
+    count_key, default, options = {
+        'paired': ('pairs', 14, ('frames',)),
+        'instr': ('repeats', 3, ('lo', 'hi')),
+        'soak': ('runs', 2, ('passes', 'zooms', 'group', 'keys')),
+    }[mode]
+    arity = (2, 3) if mode == 'soak' else (3, None)
+    (a, b, *rest), opts, _ = cli(__doc__, arity, (count_key, 'framing', *options), argv=argv)
+    count = int(opts.get(count_key, default))
+    if count < 1:
+        raise ValueError(f'{count_key} must be positive')
+    framing = framing_list([opts.get('framing', 'z1' if mode == 'soak' else 'hd')])[0]
     build_binary(a), build_binary(b)
     if mode == 'soak':
-        soak(a, b, opts, rest)
-    else:
-        (paired if mode == 'paired' else instr)(a, b, opts, [resolve(p) for p in rest])
+        return soak(a, b, framing, rest, count, opts)
+    paths = [resolve(p) for p in rest]
+    if mode == 'instr':
+        lo, hi = int(opts.get('lo', 200)), int(opts.get('hi', 1200))
+        if not 2 <= lo < hi:
+            raise ValueError('expected 2 <= lo < hi')
+        return instr(a, b, framing, paths, count, lo, hi)
+    paired(a, b, framing, paths, count, int(opts.get('frames', 200)))
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        die(error.stderr.strip()[-300:] or str(error))
+    except (ValueError, OSError, subprocess.TimeoutExpired, FloatingPointError) as error:
+        die(str(error))
