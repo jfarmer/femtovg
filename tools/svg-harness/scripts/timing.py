@@ -282,6 +282,11 @@ def soak(a, b, framing, rest, runs, opts):
     la, lb = build_info(a)['label'], build_info(b)['label']
     print(f'## Soak: {len(data["A"])} frames per build over {runs} runs ({listing}), {la} -> {lb}\n')
     print(table(['measure', 'A', 'B', 'change (%)', 'range over runs and passes (%)'], rows))
+    print('\nA and B pool all frames per build. For p50, change and range give the median and range of '
+          'percentage changes between paired pass medians. For p95 and p99, change compares the two '
+          'nearest-rank percentiles before rounding.')
+    print('Memory peaks require all frames. Retained memory uses the final frame. '
+          'A dash means unavailable or inapplicable.')
 
 
 def main():
