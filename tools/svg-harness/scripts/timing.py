@@ -20,6 +20,8 @@ Bold marks a change beyond 3 % whose spread stays on one side of zero, and memor
 import json, math, os, platform, re, statistics, subprocess, sys
 from typing import NamedTuple, Optional
 
+import numpy as np
+
 from common import (FRAMINGS, MAJOR_MEMORY_PCT, MAJOR_TIMING_PCT, OUT, bold, build_binary, build_info, cli, die,
                     framing_list, table)
 from corpus import resolve, select
@@ -69,15 +71,17 @@ def paired_runs(a, b, count, measure):
 
 
 def comparison(pairs) -> Optional[Comparison]:
-    if not pairs:
-        die('no observations')
-    # Keep the whole comparison unavailable if either arm lacks a usable measurement.
-    if any(x is None or not math.isfinite(x) or x <= 0 for pair in pairs for x in pair):
+    samples = np.asarray(pairs, dtype=np.float64)
+    if samples.ndim != 2 or samples.shape[1] != 2 or len(samples) == 0:
+        die('expected one (before, after) row per pair')
+    # A missing counter becomes NaN. Keep both arms unavailable for this metric.
+    if not np.isfinite(samples).all() or (samples <= 0).any():
         return None
-    a, b = zip(*pairs)
-    changes = [100 * (y / x - 1) for x, y in pairs]
-    return Comparison(statistics.median(a), statistics.median(b),
-                      statistics.median(changes), min(changes), max(changes))
+    before, after = samples.T
+    with np.errstate(all='raise'):
+        changes = 100 * (after / before - 1)
+        a, b = np.median(samples, axis=0)
+        return Comparison(a, b, np.median(changes), changes.min(), changes.max())
 
 
 def change_cells(result: Optional[Comparison]):

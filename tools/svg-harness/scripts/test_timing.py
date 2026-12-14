@@ -4,6 +4,8 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+
 import timing
 
 
@@ -26,6 +28,14 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(result.after, 9)
         self.assertAlmostEqual(result.change_pct, 10)
         self.assertEqual(timing.comparison_cells(result), ('10.0000', '9.0000', '+10.0', '-10.0 .. +400.0'))
+
+    def test_comparison_requires_one_row_per_pair(self):
+        pairs = np.array([[1, 4], [2, 6], [3, 3]])
+        self.assertEqual(timing.comparison(pairs), timing.Comparison(2, 4, 200, 0, 300))
+        self.assertEqual(timing.comparison(pairs[:1]), timing.Comparison(1, 4, 300, 300, 300))
+        for invalid in (pairs.T, pairs[:, 0], pairs[:, :1], pairs[:, :, None]):
+            with self.subTest(shape=invalid.shape), self.assertRaises(SystemExit):
+                timing.comparison(invalid)
 
     def test_unusable_measurement_invalidates_the_metric_in_either_arm(self):
         for bad in (None, 0, -1, math.inf, math.nan):
