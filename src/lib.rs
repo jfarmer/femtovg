@@ -418,8 +418,7 @@ pub struct Canvas<T: Renderer> {
     renderer: T,
     text_context: Rc<RefCell<TextContextImpl>>,
     glyph_atlas: Rc<GlyphAtlas>,
-    // Glyph atlas used for direct rendering of color glyphs. It is dropped by the flush of a
-    // frame that drew none from it, or that left it above EPHEMERAL_ATLAS_TEXTURES.
+    // Glyph atlas used for direct rendering of color glyphs. A flush without any such draws releases it.
     ephemeral_glyph_atlas: Option<Rc<GlyphAtlas>>,
     ephemeral_glyph_atlas_used: bool,
     current_render_target: RenderTarget,
@@ -750,20 +749,11 @@ where
         command_buffer
     }
 
-    /// Ends a frame for the atlas of directly drawn color glyphs. The atlas stays while each
-    /// frame draws from it, so that a still or turning emoji is decoded and resized once and
-    /// not in every frame. A scale that changes with every frame adds a size of each glyph in
-    /// every frame: past EPHEMERAL_ATLAS_TEXTURES the atlas starts over.
     fn release_ephemeral_glyph_atlas(&mut self) {
         let used = std::mem::take(&mut self.ephemeral_glyph_atlas_used);
-        let keep = used
-            && self
-                .ephemeral_glyph_atlas
-                .as_ref()
-                .is_some_and(|atlas| atlas.glyph_textures.borrow().len() <= EPHEMERAL_ATLAS_TEXTURES);
-        if !keep {
-            if let Some(atlas) = self.ephemeral_glyph_atlas.take() {
-                atlas.clear(self);
+        if let Some(atlas) = self.ephemeral_glyph_atlas.take() {
+            if atlas.end_frame(self, used) {
+                self.ephemeral_glyph_atlas = Some(atlas);
             }
         }
     }
@@ -5351,8 +5341,7 @@ fn decoration_metrics_fall_back_without_os2_and_post() {
 /// Glyphs are drawn directly instead of through the shared atlas when the
 /// transform is more than a uniform scale and translation, when they are too
 /// large to cache, or when a gradient or image paint is scaled. PNG glyphs
-/// have no outline to draw, so they go through an atlas that lives from the
-/// first such draw of a frame until the flush.
+/// have no outline to draw, so they use a separate atlas while frames keep drawing them.
 #[cfg(any(feature = "textlayout", feature = "swash"))]
 #[test]
 fn png_glyphs_drawn_directly_use_an_ephemeral_atlas() {
@@ -5421,11 +5410,142 @@ fn png_glyphs_drawn_directly_use_an_ephemeral_atlas() {
     }
 }
 
-/// The atlas of directly drawn color glyphs starts over once a frame leaves it with more
-/// textures than it may keep: a scale that changes every frame adds a size in every frame.
 #[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
 #[test]
-fn the_ephemeral_atlas_starts_over_past_its_texture_limit() {
+fn direct_bitmap_overflow_reuses_pages_and_follows_a_new_run() {
+    let text_context = TextContext::default();
+    let font = text_context.add_font_mem(&text::test_fonts::png_glyph_font()).unwrap();
+    let mut canvas = Canvas::new_with_text_context(RecordingRenderer::default(), text_context).unwrap();
+    canvas.set_size(400, 400, 1.0);
+    let mut draw = |sizes: &[u32]| {
+        let before = canvas.renderer.image_allocation_attempts;
+        for &size in sizes {
+            let paint = Paint::color(Color::black()).with_font_size(size as f32);
+            let glyph = PositionedGlyph {
+                x: 0.0,
+                y: 350.0,
+                glyph_id: 0,
+            };
+            canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+        }
+        canvas.flush_to_output(());
+        if let Some(atlas) = &canvas.ephemeral_glyph_atlas {
+            let retained = atlas.glyph_textures.borrow().len();
+            assert!(retained <= EPHEMERAL_ATLAS_TEXTURES);
+            assert_eq!(retained, atlas.rendered_glyphs.borrow().len());
+        }
+        canvas.renderer.image_allocation_attempts - before
+    };
+    // Each of these sizes occupies a whole page.
+    let run = [300, 301, 302, 303, 304];
+    assert_eq!(draw(&run), 5);
+    assert_eq!(draw(&run), 1);
+    assert_eq!(draw(&[301, 303, 305, 306]), 2);
+    // Stale entries forced a reset. The next frame repacks the new set once.
+    assert_eq!(draw(&[301, 303, 305, 306]), 4);
+    assert_eq!(draw(&[301, 303, 305, 306]), 0);
+    assert_eq!(draw(&[307, 308, 309, 310]), 4);
+    assert_eq!(draw(&[307, 308, 309, 310]), 4);
+    assert_eq!(draw(&[307, 308, 309, 310]), 0);
+    draw(&[]);
+    draw(&[]);
+    assert!(canvas.ephemeral_glyph_atlas.is_none());
+    assert_eq!(
+        canvas.renderer.image_allocation_attempts,
+        canvas.renderer.image_deletion_count
+    );
+}
+
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn a_reordered_run_that_fits_a_fresh_atlas_stops_allocating() {
+    let text_context = TextContext::default();
+    let font = text_context.add_font_mem(&text::test_fonts::png_glyph_font()).unwrap();
+    let mut canvas = Canvas::new_with_text_context(RecordingRenderer::default(), text_context).unwrap();
+    canvas.set_size(400, 400, 1.0);
+    let mut draw = |sizes: &[u32]| {
+        let before = canvas.renderer.image_allocation_attempts;
+        for &size in sizes {
+            let paint = Paint::color(Color::black()).with_font_size(size as f32);
+            let glyph = PositionedGlyph {
+                x: 0.0,
+                y: 350.0,
+                glyph_id: 0,
+            };
+            canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+        }
+        canvas.flush_to_output(());
+        canvas.renderer.image_allocation_attempts - before
+    };
+    // Four small glyphs fill one page. In a fresh atlas they can share the four large glyphs' pages.
+    let run = [256, 257, 258, 259, 245, 244, 243, 242];
+    draw(&run[4..]);
+    draw(&run);
+    draw(&run);
+    assert_eq!(draw(&run), 0);
+}
+
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn equal_rectangles_in_reverse_order_reuse_the_same_pages() {
+    let text_context = TextContext::default();
+    let mut run: [FontId; 5] =
+        std::array::from_fn(|_| text_context.add_font_mem(&text::test_fonts::png_glyph_font()).unwrap());
+    let mut canvas = Canvas::new_with_text_context(RecordingRenderer::default(), text_context).unwrap();
+    canvas.set_size(400, 400, 1.0);
+    let mut draw = |fonts: &[FontId]| {
+        let before = canvas.renderer.image_allocation_attempts;
+        for &font in fonts {
+            let paint = Paint::color(Color::black()).with_font_size(300.0);
+            let glyph = PositionedGlyph {
+                x: 0.0,
+                y: 350.0,
+                glyph_id: 0,
+            };
+            canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+        }
+        canvas.flush_to_output(());
+        canvas.renderer.image_allocation_attempts - before
+    };
+    assert_eq!(draw(&run), 5);
+    for _ in 0..4 {
+        run.reverse();
+        assert_eq!(draw(&run), 1);
+    }
+}
+
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn overflow_keeps_pages_when_small_glyphs_fill_earlier_gaps() {
+    let text_context = TextContext::default();
+    let font = text_context.add_font_mem(&text::test_fonts::png_glyph_font()).unwrap();
+    let mut canvas = Canvas::new_with_text_context(RecordingRenderer::default(), text_context).unwrap();
+    canvas.set_size(400, 400, 1.0);
+    let mut draw = |sizes: &[f32]| {
+        let before = canvas.renderer.image_allocation_attempts;
+        for &size in sizes {
+            let paint = Paint::color(Color::black()).with_font_size(size);
+            let glyph = PositionedGlyph {
+                x: 0.0,
+                y: 350.0,
+                glyph_id: 0,
+            };
+            canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+        }
+        canvas.flush_to_output(());
+        canvas.renderer.image_allocation_attempts - before
+    };
+    let run = [256.0, 257.0, 258.0, 259.0, 260.0, 245.0, 244.0, 243.0, 242.0];
+    assert_eq!(draw(&run), 5);
+    for _ in 0..4 {
+        assert_eq!(draw(&run), 1);
+    }
+}
+
+/// Changing scale every frame must not grow the retained atlas past its limit.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn the_ephemeral_atlas_stays_bounded_during_zoom() {
     use crate::text::test_fonts::png_glyph_font;
 
     let text_context = TextContext::default();
@@ -5880,5 +6000,27 @@ fn random_api_sequences_keep_one_consistent_stack() {
             }
         }
         canvas.flush_to_output(());
+    }
+}
+
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn an_overflow_reset_releases_the_host_atlas() {
+    let context = TextContext::default();
+    let font = context.add_font_mem(&text::test_fonts::png_glyph_font()).unwrap();
+    let mut canvas = Canvas::new_with_text_context(RecordingRenderer::default(), context).unwrap();
+    canvas.set_size(400, 400, 1.0);
+    for first in [300, 310] {
+        for size in first..first + 4 {
+            let glyph = PositionedGlyph {
+                x: 10.0,
+                y: 350.0,
+                glyph_id: 0,
+            };
+            let paint = Paint::color(Color::black()).with_font_size(size as f32);
+            canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+        }
+        canvas.flush_to_output(());
+        assert_eq!(canvas.ephemeral_glyph_atlas.is_some(), first == 300);
     }
 }

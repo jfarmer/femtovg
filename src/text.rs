@@ -237,6 +237,7 @@ pub struct RenderedGlyph {
     bearing_y: f32,
     atlas_x: u32,
     atlas_y: u32,
+    used: bool,
     color_glyph: bool,
     // The width and height of one atlas texel when the glyph is drawn, in pixels at the font
     // size. Both are 1, except for a bitmap glyph that is drawn from a smaller copy.
@@ -626,8 +627,9 @@ impl PendingMask<'_> {
 pub struct GlyphAtlas {
     pub rendered_glyphs: RefCell<FnvHashMap<RenderedGlyphId, Option<RenderedGlyph>>>,
     pub glyph_textures: RefCell<Vec<FontTexture>>,
-    // How the atlas textures are sampled.
-    texture_flags: ImageFlags,
+    direct: bool,
+    rectangles: RefCell<Vec<[u16; 2]>>,
+    overflow: RefCell<Vec<[u16; 2]>>,
     #[cfg(feature = "swash")]
     swash_scale_context: Rc<RefCell<swash::scale::ScaleContext>>,
 }
@@ -635,20 +637,22 @@ pub struct GlyphAtlas {
 impl GlyphAtlas {
     /// An atlas whose quads are drawn 1:1 at whole pixels, so it is sampled NEAREST.
     pub(crate) fn new(text_context: &Rc<RefCell<TextContextImpl>>) -> Self {
-        Self::with_texture_flags(text_context, ImageFlags::NEAREST)
+        Self::with_direct_rendering(text_context, false)
     }
 
     /// An atlas for glyphs drawn through a transform: it is sampled linearly. A linear tap
     /// reaches half a texel past a quad's edge, into the glyph's blank padding and margin.
     pub(crate) fn new_linear(text_context: &Rc<RefCell<TextContextImpl>>) -> Self {
-        Self::with_texture_flags(text_context, ImageFlags::empty())
+        Self::with_direct_rendering(text_context, true)
     }
 
-    fn with_texture_flags(_text_context: &Rc<RefCell<TextContextImpl>>, texture_flags: ImageFlags) -> Self {
+    fn with_direct_rendering(_text_context: &Rc<RefCell<TextContextImpl>>, direct: bool) -> Self {
         Self {
             rendered_glyphs: RefCell::default(),
             glyph_textures: RefCell::default(),
-            texture_flags,
+            direct,
+            rectangles: RefCell::default(),
+            overflow: RefCell::default(),
             #[cfg(feature = "swash")]
             swash_scale_context: (**_text_context).borrow().swash_scale_context(),
         }
@@ -740,10 +744,20 @@ impl GlyphAtlas {
                 }
             };
 
-            let Some(rendered) = glyph_cache_entry.get() else {
+            let Some(rendered) = glyph_cache_entry.into_mut() else {
                 return Ok(());
             };
 
+            if self.direct && !rendered.used {
+                rendered.used = true;
+                let mut rectangles = self.rectangles.borrow_mut();
+                if rectangles.len() < Self::MAX_SEQUENCE {
+                    rectangles.push([
+                        (rendered.width + 2 * GLYPH_MARGIN) as u16,
+                        (rendered.height + 2 * GLYPH_MARGIN) as u16,
+                    ]);
+                }
+            }
             if let Some(texture) = self.glyph_textures.borrow().get(rendered.texture_index) {
                 let image_id = texture.image_id;
                 let size = texture.atlas.size();
@@ -948,6 +962,7 @@ impl GlyphAtlas {
         };
 
         let rendered_glyph = RenderedGlyph {
+            used: false,
             width: width - 2 * GLYPH_MARGIN,
             height: height - 2 * GLYPH_MARGIN,
             bearing_x,
@@ -1094,6 +1109,7 @@ impl GlyphAtlas {
         };
 
         Ok(Some(RenderedGlyph {
+            used: false,
             texture_index: dst_index,
             width: alloc_width - 2 * GLYPH_MARGIN,
             height: alloc_height - 2 * GLYPH_MARGIN,
@@ -1277,6 +1293,7 @@ impl GlyphAtlas {
         canvas.update_image(dst_image_id, crate::image::ImageSource::from(img), target_x, target_y)?;
 
         Ok(Some(RenderedGlyph {
+            used: false,
             texture_index: dst_index,
             width: alloc_width - 2 * GLYPH_MARGIN,
             height: alloc_height - 2 * GLYPH_MARGIN,
@@ -1322,7 +1339,12 @@ impl GlyphAtlas {
             // anti-aliasing (ClearType®), and the atlas debug display is much
             // clearer with different colors. Also, Rgba8 is required for color
             // fonts (typically used for emojis).
-            let info = ImageInfo::new(self.texture_flags, atlas.size().0, atlas.size().1, PixelFormat::Rgba8);
+            let flags = if self.direct {
+                ImageFlags::empty()
+            } else {
+                ImageFlags::NEAREST
+            };
+            let info = ImageInfo::new(flags, atlas.size().0, atlas.size().1, PixelFormat::Rgba8);
             let image_id = canvas.images.alloc(&mut canvas.renderer, info)?;
 
             #[cfg(feature = "debug_inspector")]
@@ -1349,13 +1371,63 @@ impl GlyphAtlas {
         texture_search_result.ok_or(ErrorKind::UnknownError)
     }
 
-    pub(crate) fn clear<T: Renderer>(&self, canvas: &mut Canvas<T>) {
-        let image_ids = std::mem::take(&mut *self.glyph_textures.borrow_mut())
-            .into_iter()
-            .map(|font_texture| font_texture.image_id);
-        image_ids.for_each(|id| canvas.delete_image(id));
+    // No successful bitmap placement is smaller than one pixel plus padding and margin.
+    // One more than the area bound suffices to witness failure in every longer sequence.
+    const MIN_SIDE: usize = 1 + 2 * (GLYPH_PADDING + GLYPH_MARGIN) as usize;
+    const MAX_SEQUENCE: usize =
+        crate::EPHEMERAL_ATLAS_TEXTURES * TEXTURE_SIZE * TEXTURE_SIZE / (Self::MIN_SIDE * Self::MIN_SIDE) + 1;
 
-        self.rendered_glyphs.borrow_mut().clear();
+    // Replay only the allocator, without rasterizing or allocating any textures.
+    fn fits_from_empty(rectangles: &[[u16; 2]]) -> bool {
+        let mut pages = [(); crate::EPHEMERAL_ATLAS_TEXTURES].map(|_| Atlas::new(TEXTURE_SIZE, TEXTURE_SIZE));
+        rectangles
+            .iter()
+            .all(|&[w, h]| pages.iter_mut().any(|page| page.add_rect(w.into(), h.into()).is_some()))
+    }
+
+    fn fits(&self, rectangles: &mut Vec<[u16; 2]>) -> bool {
+        let mut overflow = self.overflow.borrow_mut();
+        // Packing depends only on the ordered padded dimensions. Remember one failed packing.
+        if !overflow.is_empty() && *overflow == *rectangles {
+            return false;
+        }
+        if Self::fits_from_empty(rectangles) {
+            return true;
+        }
+        std::mem::swap(&mut *overflow, rectangles);
+        false
+    }
+
+    pub(crate) fn end_frame<T: Renderer>(&self, canvas: &mut Canvas<T>, used: bool) -> bool {
+        let mut textures = self.glyph_textures.borrow_mut();
+        let mut glyphs = self.rendered_glyphs.borrow_mut();
+        let limit = crate::EPHEMERAL_ATLAS_TEXTURES;
+        let mut rectangles = self.rectangles.borrow_mut();
+        // A fresh packing can recover both obsolete space and a poor insertion order.
+        let reset = !used
+            || (textures.len() > limit && (glyphs.values().flatten().any(|g| !g.used) || self.fits(&mut rectangles)));
+        rectangles.clear();
+        let keep = if reset { 0 } else { textures.len().min(limit) };
+        for texture in textures.drain(keep..) {
+            canvas.delete_image(texture.image_id);
+        }
+        // Release the empty atlas and its backing storage with it.
+        if reset {
+            return false;
+        }
+        glyphs.retain(|_, glyph| {
+            let Some(glyph) = glyph else { return false };
+            glyph.used = false;
+            glyph.texture_index < keep
+        });
+        // Allow room for another working set without retaining an arbitrarily large frame.
+        if glyphs.capacity() > 2 * glyphs.len() {
+            glyphs.shrink_to_fit();
+        }
+        if textures.capacity() > 2 * limit {
+            textures.shrink_to_fit();
+        }
+        true
     }
 }
 
@@ -1481,4 +1553,38 @@ fn rejected_fonts_preserve_shaping_caches() {
         }
         assert!(context.shaping_run_cache.is_empty() && context.shaped_words_cache.is_empty());
     }
+}
+
+#[cfg(all(test, feature = "textlayout", feature = "image-loading"))]
+#[test]
+fn missing_glyph_does_not_discard_a_full_direct_atlas() {
+    let context = crate::TextContext::default();
+    let font = context.add_font_mem(&test_fonts::png_glyph_font()).unwrap();
+    let mut canvas = Canvas::new_with_text_context(crate::RecordingRenderer::default(), context).unwrap();
+    canvas.set_size(400, 400, 1.0);
+    for size in 300..305 {
+        let paint = crate::Paint::color(crate::Color::black()).with_font_size(size as f32);
+        let glyph = PositionedGlyph {
+            x: 0.0,
+            y: 350.0,
+            glyph_id: 0,
+        };
+        canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+    }
+    let atlas = canvas.ephemeral_glyph_atlas.as_ref().unwrap();
+    assert_eq!(atlas.glyph_textures.borrow().len(), 5);
+    let mut missing = *atlas.rendered_glyphs.borrow().keys().next().unwrap();
+    missing.glyph_index = 1;
+    atlas.rendered_glyphs.borrow_mut().insert(missing, None);
+    canvas.flush_to_output(());
+    assert_eq!(
+        canvas
+            .ephemeral_glyph_atlas
+            .as_ref()
+            .unwrap()
+            .glyph_textures
+            .borrow()
+            .len(),
+        4
+    );
 }
