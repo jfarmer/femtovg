@@ -102,10 +102,16 @@ pub enum RenderMode {
 }
 
 #[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
+enum GlyphSize {
+    Standard(u32),
+    Bitmap { ppem: u16, width: u16, height: u16 },
+}
+
+#[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
 pub struct RenderedGlyphId {
     glyph_index: u16,
     font_id: FontId,
-    size: u32,
+    size: GlyphSize,
     line_width: u32,
     render_mode: RenderMode,
     subpixel_location: i8,
@@ -119,7 +125,7 @@ impl RenderedGlyphId {
     fn new(
         glyph_index: u16,
         font_id: FontId,
-        font_size: f32,
+        size: GlyphSize,
         line_width: f32,
         mode: RenderMode,
         subpixel_location: i8,
@@ -132,7 +138,7 @@ impl RenderedGlyphId {
         Self {
             glyph_index,
             font_id,
-            size: (font_size * 10.0).trunc() as u32,
+            size,
             line_width: (line_width * 10.0).trunc() as u32,
             render_mode: mode,
             subpixel_location,
@@ -666,7 +672,7 @@ impl std::fmt::Debug for GlyphAtlas {
 
 impl GlyphAtlas {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_atlas<T: Renderer>(
+    pub(crate) fn render_atlas<T: Renderer, const COLOR: bool>(
         &self,
         canvas: &mut Canvas<T>,
         font_id: FontId,
@@ -679,6 +685,11 @@ impl GlyphAtlas {
         normalized_coords: &[i16],
         foreground: Option<[u8; 3]>,
     ) -> Result<GlyphDrawCommands, ErrorKind> {
+        let size = if COLOR {
+            font_size.to_bits()
+        } else {
+            (font_size * 10.0).trunc() as u32
+        };
         let mut alpha_cmd_map = FnvHashMap::default();
         let mut color_cmd_map = FnvHashMap::default();
 
@@ -703,10 +714,30 @@ impl GlyphAtlas {
             // entry for each color.
             let foreground = foreground.filter(|_| font.uses_text_color(glyph.glyph_id));
 
-            let id = RenderedGlyphId::new(
+            // The strike selector and the final texel dimensions determine bitmap pixels.
+            // Scaled-down copies and color layers keep their exact size.
+            let bitmap = if COLOR && !font.has_color_layers(glyph.glyph_id) {
+                font.glyph(font_face, glyph.glyph_id, normalized_coords).and_then(|g| {
+                    let m = &g.metrics;
+                    let scale = font.scale(font_size);
+                    if g.path.is_some() || m.width.max(m.height) * scale > MAX_GLYPH_SIDE as f32 {
+                        return None;
+                    }
+                    let key = GlyphSize::Bitmap {
+                        ppem: font_size.ceil() as u16,
+                        width: bitmap_side(m.width, scale) as u16,
+                        height: bitmap_side(m.height, scale) as u16,
+                    };
+                    let origin = [m.bearing_x * scale, (m.height - m.bearing_y) * scale];
+                    Some((key, origin))
+                })
+            } else {
+                None
+            };
+            let mut id = RenderedGlyphId::new(
                 glyph.glyph_id,
                 font_id,
-                font_size,
+                bitmap.map_or(GlyphSize::Standard(size), |b| b.0),
                 line_width,
                 mode,
                 subpixel_location,
@@ -715,6 +746,15 @@ impl GlyphAtlas {
             );
 
             let mut rendered_glyphs = self.rendered_glyphs.borrow_mut();
+            // A failed strike decode can fall back to a size-dependent outline in swash.
+            if cfg!(feature = "swash")
+                && bitmap.is_some()
+                && rendered_glyphs
+                    .get(&id)
+                    .is_some_and(|g| g.as_ref().is_none_or(|g| g.bitmap_origin.is_none()))
+            {
+                id.size = GlyphSize::Standard(size);
+            }
             let glyph_cache_entry = rendered_glyphs.entry(id);
             let glyph_cache_entry = match glyph_cache_entry {
                 std::collections::hash_map::Entry::Occupied(occupied_entry) => occupied_entry,
@@ -769,6 +809,7 @@ impl GlyphAtlas {
                 if let Some([origin_x, origin_y]) = rendered.bitmap_origin {
                     // The bitmap keeps its whole size and its bottom left corner goes to the
                     // nearest pixel corner, a tie to the right and up as CoreText rounds it.
+                    let [origin_x, origin_y] = bitmap.map_or([origin_x, origin_y], |b| b.1);
                     let bottom = (glyph.y.round() + origin_y - 0.5).ceil();
                     q.x0 = left + (origin_x + 0.5).floor() - GLYPH_PADDING as f32;
                     q.y0 = bottom - (rendered.height - GLYPH_PADDING) as f32;

@@ -550,7 +550,7 @@ fn swash_fill_at_negative_x_uses_the_mask_for_its_subpixel_offset() {
     ] {
         let glyph = PositionedGlyph { x, y: 70.0, glyph_id };
         let commands = atlas
-            .render_atlas(
+            .render_atlas::<_, false>(
                 &mut canvas,
                 font_id,
                 font,

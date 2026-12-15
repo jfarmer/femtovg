@@ -2505,7 +2505,7 @@ where
             result?;
             GlyphDrawCommands::default()
         } else {
-            self.glyph_atlas.clone().render_atlas(
+            self.glyph_atlas.clone().render_atlas::<_, false>(
                 self,
                 font_id,
                 font,
@@ -2578,7 +2578,7 @@ where
                     }
                 };
 
-                atlas.render_atlas(
+                atlas.render_atlas::<_, true>(
                     self,
                     font_id,
                     font,
@@ -5345,6 +5345,102 @@ fn decoration_metrics_fall_back_without_os2_and_post() {
         fills[0].len(),
         2,
         "expected underline + strikethrough rects in one fill, got {fills:?}"
+    );
+}
+
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn a_direct_bitmap_can_change_width_within_a_tenth_of_a_pixel() {
+    use crate::text::test_fonts::offset_png_glyph_font;
+
+    let text_context = TextContext::default();
+    let font = text_context.add_font_mem(&offset_png_glyph_font()).unwrap();
+    let mut canvas = Canvas::new_with_text_context(RecordingRenderer::default(), text_context).unwrap();
+    canvas.set_size(400, 400, 1.0);
+    // The glyph is 1.5 em wide. These sizes straddle the rounding boundary at 150.5 pixels.
+    for (size, expected) in [(100.33, 150.0), (100.34, 151.0), (100.33, 150.0)] {
+        let glyph = PositionedGlyph {
+            x: 10.0,
+            y: 200.0,
+            glyph_id: 0,
+        };
+        let paint = Paint::color(Color::black()).with_font_size(size);
+        canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+        canvas.flush_to_output(());
+        let verts = canvas.renderer.last_verts.borrow();
+        let offset = canvas
+            .renderer
+            .last_commands
+            .borrow()
+            .iter()
+            .find_map(|c| c.triangles_verts)
+            .unwrap()
+            .0;
+        let width = verts[offset + 1].x - verts[offset].x;
+        assert_eq!(width, expected + 2.0 * text::GLYPH_PADDING as f32);
+    }
+}
+
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn bitmap_identity_separates_strikes_and_reuses_matching_dimensions() {
+    let context = TextContext::default();
+    let font = context.add_font_mem(&text::test_fonts::png_glyph_font()).unwrap();
+    let mut canvas = Canvas::new_with_text_context(RecordingRenderer::default(), context).unwrap();
+    canvas.set_size(400, 400, 1.0);
+    for (size, count) in [(40.0, 1), (40.01, 2), (40.02, 2), (40.51, 3)] {
+        let glyph = PositionedGlyph {
+            x: 10.0,
+            y: 180.0,
+            glyph_id: 0,
+        };
+        let paint = Paint::color(Color::black()).with_font_size(size);
+        canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+        assert_eq!(canvas.glyph_atlas.rendered_glyphs.borrow().len(), count, "size {size}");
+    }
+}
+
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn bitmap_identity_preserves_the_current_origin_on_a_hit() {
+    let context = TextContext::default();
+    let font = context
+        .add_font_mem(&text::test_fonts::offset_png_glyph_font())
+        .unwrap();
+    let mut canvas = Canvas::new_with_text_context(RecordingRenderer::default(), context).unwrap();
+    canvas.set_size(400, 400, 1.0);
+    // Same strike and dimensions. The bottom bearing crosses half a pixel at 103.2 px.
+    let mut ys = Vec::new();
+    for size in [103.19, 103.21, 103.19] {
+        let glyph = PositionedGlyph {
+            x: 10.0,
+            y: 200.0,
+            glyph_id: 0,
+        };
+        let paint = Paint::color(Color::black()).with_font_size(size);
+        canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+        canvas.flush_to_output(());
+        let offset = canvas
+            .renderer
+            .last_commands
+            .borrow()
+            .iter()
+            .find_map(|c| c.triangles_verts)
+            .unwrap()
+            .0;
+        ys.push(canvas.renderer.last_verts.borrow()[offset].y);
+    }
+    assert_eq!(ys[0], ys[2]);
+    assert_eq!((ys[0] - ys[1]).abs(), 1.);
+    assert_eq!(
+        canvas
+            .ephemeral_glyph_atlas
+            .as_ref()
+            .unwrap()
+            .rendered_glyphs
+            .borrow()
+            .len(),
+        1
     );
 }
 
