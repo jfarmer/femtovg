@@ -119,15 +119,22 @@ A pixel differs when a channel is more than 20/255 off; a frame's metric is the 
   shared target directory cargo can link a library built from another tree, and checks that the tree's wgpu
   shaders are in the binary.
 - Results and kept frames are tagged with the binary's rev and mtime; after a rebuild, `run.py` drops the old rows.
-- Rebuild both harness binaries before using `timing.py`. The `time` command now reports `cpu.mean_ms`
-  as mean CPU time per frame over frames 2 through N. The whole-run `user_s` and `sys_s` include frame 1.
-- `timing.py` alternates the builds and reports frame 1 apart from the steady state. It warns when the load
-  average is high; background work shifts a median by a few percent. For small differences, `timing.py instr`
-  counts instructions instead.
-  To check run-to-run variation, use `./timing.py base base FILE`. Both runs in each pair are independent
-  even when the build names match. In the default and `instr` reports, A and B show each build's median.
-  Change is the median of the percentage changes within pairs. A dash means a measurement was unavailable
-  or nonpositive in at least one pair.
+- Rebuild both binaries for `time --worker`. Run `./timing.py base base FILE` as a control before comparing
+  builds. Each file gets two persistent processes. Both finish startup and one untimed block, then draw for
+  `warmup=150` ms before each measured block of `frames=200` frames. Frame 1 is reported separately.
+- The default `pairs=14` gives seven ABBA or BAAB blocks, randomized with `seed=0`. Each block combines
+  adjacent B/A ratios by geometric mean to cancel a constant multiplier on the second position. Change
+  is the median across blocks. MAD measures their spread in percentage points. Wins count faster B blocks.
+  A and B are separate medians. If their ratio differs from the paired estimate by more than
+  three percentage points, the script warns and suppresses bolding for that row.
+- Use `raw=run.json` to save build metadata, run order (0 for A first, 1 for B first) and each
+  block's timing summary. Choose a fresh filename for each comparison.
+- Check AB and BA separately. If they disagree materially, repeat with longer warmup on an idle machine.
+  Compare small changes with control spread and check CPU work with `timing.py instr`.
+- Without `--worker`, `time` reports `cpu.mean_ms` over frames 2 through N. In worker mode all N frames
+  follow startup and warmup and contribute to the mean.
+- In `instr`, change is the median of the percentage changes within pairs. A dash means a measurement
+  was unavailable or nonpositive in at least one pair.
 - In soak reports, A and B pool all frames for the median and nearest-rank p95 and p99.
   The p50 change and spread use paired pass medians. The p95 and p99 changes compare the pooled percentiles.
   A memory peak requires readings for every frame. Held memory uses the final frame of the last run.

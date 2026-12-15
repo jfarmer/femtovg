@@ -25,7 +25,7 @@ Renders SVG files through usvg and femtovg's wgpu backend, headless.
 
 Usage:
   svg-harness render [options] IN.svg OUT.png
-  svg-harness time [options] [--frames N] IN.svg
+  svg-harness time [options] [--frames N] [--worker] IN.svg
   svg-harness ladder [options] --zooms Z1,Z2,... IN.svg OUTPREFIX
   svg-harness soak [options] [--passes N] [--zooms Z1,Z2,...] LIST.txt OUT.csv
 
@@ -36,6 +36,8 @@ Commands:
            minimum over frames 2..N of the encode time (scene walk and flush) and the wall time (to
            GPU completion), and the run's user and system CPU seconds.
            cpu.mean_ms averages CPU time over frames 2..N. user_s and sys_s include frame 1.
+           With --worker, keep the device and canvas alive. Each line on stdin gives warmup
+           milliseconds before a block of N measured frames. Emit one JSON line per block.
   ladder   Draws one frame per zoom on one persistent canvas, as a zoom gesture does, and writes
            OUTPREFIX.00.png, OUTPREFIX.01.png, ...
   soak     Draws every SVG listed in LIST.txt (one path per line) at each zoom (default 1,2,4) for
@@ -84,6 +86,7 @@ struct Args {
     stats: bool,
     tree: bool,
     tree_size: bool,
+    worker: bool,
     frames: usize,
     passes: usize,
     zooms: Option<Vec<f32>>,
@@ -121,6 +124,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         stats: false,
         tree: false,
         tree_size: false,
+        worker: false,
         frames: 200,
         passes: 3,
         zooms: None,
@@ -183,6 +187,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                     }
                 }
             }
+            "--worker" if matches!(args.command, Command::Time) => args.worker = true,
             "--stats" => args.stats = true,
             "--tree" => args.tree = true,
             "--tree-size" => args.tree_size = true,
@@ -283,12 +288,40 @@ fn time(args: &Args) -> Result<(), String> {
     let mut session = Session::new(args.scene.clone(), args.canvas)?;
     session.painter.stats.invalid_filter_refs_dropped += dropped;
     let baseline = start_sampling(args.stats);
+    if args.worker {
+        use std::io::Write;
+        let first = session.draw(&tree, args.zoom);
+        for line in std::io::stdin().lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            let ms: u64 = parse_number("warmup milliseconds", line.trim())?;
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(ms) {
+                session.draw(&tree, args.zoom);
+            }
+            time_block(args, &tree, &mut session, Some(first.wall), baseline);
+            std::io::stdout().flush().map_err(|e| e.to_string())?;
+        }
+    } else {
+        time_block(args, &tree, &mut session, None, baseline);
+    }
+    Ok(())
+}
+
+fn time_block(
+    args: &Args,
+    tree: &usvg::Tree,
+    session: &mut Session,
+    first: Option<std::time::Duration>,
+    baseline: Option<mem::Sample>,
+) {
     let cpu_before = stats::rusage();
-    let first = session.draw(&tree, args.zoom);
-    let steady = stats::rusage();
+    let (first, count, steady) = match first {
+        Some(startup) => (startup, args.frames, cpu_before),
+        None => (session.draw(tree, args.zoom).wall, args.frames - 1, stats::rusage()),
+    };
     let (mut encode, mut wall) = (Vec::new(), Vec::new());
-    for _ in 1..args.frames {
-        let t = session.draw(&tree, args.zoom);
+    for _ in 0..count {
+        let t = session.draw(tree, args.zoom);
         encode.push(t.encode.as_secs_f64() * 1e3);
         wall.push(t.wall.as_secs_f64() * 1e3);
     }
@@ -298,7 +331,7 @@ fn time(args: &Args) -> Result<(), String> {
     cpu_time.number("mean_ms", cpu_s * 1e3 / wall.len() as f64);
     let mut json = JsonLine::new();
     json.int("frames", args.frames as u64)
-        .number("first_ms", first.wall.as_secs_f64() * 1e3)
+        .number("first_ms", first.as_secs_f64() * 1e3)
         .object("cpu", cpu_time)
         .object("encode", stats::summary(&encode))
         .object("wall", stats::summary(&wall))
@@ -307,10 +340,9 @@ fn time(args: &Args) -> Result<(), String> {
     println!("{}", json.finish());
     if args.stats {
         let mut timing = JsonLine::new();
-        timing.number("first_ms", first.wall.as_secs_f64() * 1e3);
-        print_stats(&session, args.frames, timing, baseline);
+        timing.number("first_ms", first.as_secs_f64() * 1e3);
+        print_stats(session, args.frames, timing, baseline);
     }
-    Ok(())
 }
 
 fn ladder(args: &Args) -> Result<(), String> {

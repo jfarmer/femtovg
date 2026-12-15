@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""timing.py A B [pairs=14] [frames=200] [framing=hd] FILE...
+"""timing.py A B [pairs=14] [frames=200] [warmup=150] [seed=0] [raw=FILE] [framing=hd] FILE...
 timing.py instr A B [lo=200] [hi=1200] [repeats=3] [framing=hd] FILE...
 timing.py soak A B [LIST] [group=G] [passes=3] [runs=2] [zooms=1,2,4] [framing=z1]
 
 Frame cost of build B against build A. FILE is a path, a corpus key or a unique key substring.
 
-default  Paired runs of `svg-harness time`, alternating A B, B A, ... so drift and background load fall on both
-         builds alike. Per pair, B's median over frames 2..N divided by A's (frame 1 compiles pipelines and
-         creates atlases, so it is reported apart); the change is the median of those ratios and the spread their
-         range. Wall time runs to GPU completion; encode is the CPU's scene walk and flush.
+default  Two persistent processes per file. Each measured block follows warmup milliseconds of drawing.
+         Every two pairs run in a seeded ABBA or BAAB order. Report the median change over mirrored blocks,
+         its median absolute deviation (MAD), and both order-specific median changes. Use A A as a control.
 instr    Instructions retired and cycles per frame, as a long run minus a short run so start-up cancels out
          (/usr/bin/time -l on macOS, perf stat on Linux): steadier than time when a change is small.
 soak     `svg-harness soak` of every file in LIST (one path per line; default: the selected corpus files) for each
          build, `runs` times each in the order A B B A, summarized: CPU and wall time per frame (p50/p95/p99,
          spread over the runs' passes) and peak memory.
 
-Bold marks a change beyond 3 % whose spread stays on one side of zero, and memory changes of 10 % or more.
+The two order columns expose systematic first/second effects.
 """
 import json, math, os, platform, re, statistics, subprocess, sys
 from typing import NamedTuple, Optional
@@ -25,6 +24,7 @@ import numpy as np
 from common import (FRAMINGS, MAJOR_MEMORY_PCT, MAJOR_TIMING_PCT, OUT, bold, build_binary, build_info, cli, die,
                     framing_list, table)
 from corpus import resolve, select
+from paired import schedule, summarize, worker
 
 MiB = 1024 * 1024
 
@@ -50,8 +50,7 @@ class Timing(NamedTuple):
     first_ms: float
 
     @classmethod
-    def from_json(cls, output):
-        data = json.loads(output)
+    def from_record(cls, data):
         return cls(data['wall']['median_ms'], data['encode']['median_ms'],
                    data['cpu']['mean_ms'], data['first_ms'])
 
@@ -119,36 +118,61 @@ def time_command(build, path, framing, frames):
     return [build_binary(build), 'time', *FRAMINGS[framing].args(), '--frames', str(frames), path]
 
 
-def run_time(build, path, framing, frames) -> Timing:
-    r = checked_run(time_command(build, path, framing, frames), timeout=3600)
-    try:
-        return Timing.from_json(r.stdout)
-    except (ValueError, KeyError, TypeError) as error:
-        raise ValueError(f'{build} time {path}: invalid output ({error})') from error
-
-
 def paired(a, b, opts, paths):
-    pairs, frames = int(opts.get('pairs', 14)), int(opts.get('frames', 200))
+    frames, warmup = int(opts.get('frames', 200)), int(opts.get('warmup', 150))
+    seed = int(opts.get('seed', 0))
+    if frames < 2 or warmup < 0:
+        die('frames must be at least 2 and warmup must be nonnegative')
+    try:
+        order = list(schedule(int(opts.get('pairs', 14)), seed))
+    except ValueError as error:
+        die(str(error))
     framing = framing_list([opts.get('framing', 'hd')])[0]
     warn_if_loaded()
     rows = []
+    raw = []
     for f in paths:
-        def measure(build, _arm, _i):
-            return run_time(build, f['path'], framing, frames)
+        def command(build):
+            return [build_binary(build), 'time', '--worker', *FRAMINGS[framing].args(),
+                    '--frames', str(frames), f['path']]
 
-        runs = list(paired_runs(a, b, pairs, measure))
-        first_a, first_b = (statistics.median(t.first_ms for t in side) for side in zip(*runs))
-        wall = comparison([(x.wall_ms, y.wall_ms) for x, y in runs])
-        encode = comparison([(x.encode_ms, y.encode_ms) for x, y in runs])
-        cpu = comparison([(x.cpu_ms, y.cpu_ms) for x, y in runs])
-        rows.append((f['key'], *comparison_cells(wall), *comparison_cells(encode), *change_cells(cpu),
-                     f'{first_a:.1f} / {first_b:.1f}'))
-    la, lb = build_info(a)['label'], build_info(b)['label']
-    print(f'## {lb} against {la}: {pairs} pairs of {frames} frames at {framing}\n')
-    print(table(['file', f'wall A (ms)', f'wall B (ms)', 'wall change (%)', 'wall spread (%)', 'encode A (ms)',
-                 'encode B (ms)', 'encode change (%)', 'encode spread (%)', 'CPU change (%)', 'CPU spread (%)',
-                 'first frame A / B (ms)'], rows))
-    print(f'\nA = {la}, B = {lb}; medians over frames 2..{frames}, CPU = user + system time per frame.')
+        # Separate slots also allow an identical binary on both sides.
+        runs = [[], []]
+        with worker(command(a)) as left, worker(command(b)) as right:
+            # Finish startup on both devices before timing either side.
+            left(0)
+            right(0)
+            for first in order:
+                for side in (first, 1 - first):
+                    runs[side].append((left, right)[side](warmup))
+        if 'raw' in opts:
+            raw.append(dict(file=f['path'], a=runs[0], b=runs[1]))
+        timings = [[Timing.from_record(r) for r in samples] for samples in runs]
+        for key in ('wall', 'encode', 'cpu'):
+            x, y = ([milliseconds(getattr(t, key + '_ms')) for t in samples] for samples in timings)
+            if min(x + y) <= 0:
+                print(f"Skipping {f['key']} {key}: below timer resolution", file=sys.stderr)
+                continue
+            ratios = [v / u for u, v in zip(x, y)]
+            stats = summarize(ratios, order)
+            before, after = statistics.median(x), statistics.median(y)
+            disagreement = abs(100 * (after / before - 1) - stats['change']) > MAJOR_TIMING_PCT
+            if disagreement:
+                print(f"Warning for {f['key']} {key} — separate medians disagree with paired change. "
+                      "Check for timing shifts and repeat.", file=sys.stderr)
+            major = not disagreement and abs(stats['change']) > MAJOR_TIMING_PCT and (max(ratios) < 1 or min(ratios) > 1)
+            rows.append((f['key'], key, f'{before:.4f}', f'{after:.4f}',
+                         bold(f"{stats['change']:+.2f}", major), f"{stats['ab']:+.2f}", f"{stats['ba']:+.2f}",
+                         f"{stats['mad']:.2f}", f"{stats['wins']}/{stats['blocks']}"))
+        print(f"{f['key']} first frame A/B (ms) {runs[0][0]['first_ms']:.3f} / {runs[1][0]['first_ms']:.3f}")
+    if 'raw' in opts:
+        with open(opts['raw'], 'x') as output:
+            json.dump(dict(a=build_info(a), b=build_info(b), framing=framing, seed=seed,
+                           warmup_ms=warmup, first=order, runs=raw), output)
+    print(f'## {len(order)} pairs of {frames} frames at {framing}, warmup {warmup} ms, seed {seed}\n')
+    print(table(['file', 'measure', 'A median (ms)', 'B median (ms)', 'paired (%)', 'AB (%)', 'BA (%)',
+                 'MAD (pp)', 'B wins'], rows))
+    print(f"\nA = {build_info(a)['label']}, B = {build_info(b)['label']}")
 
 
 def counters(build, path, framing, frames) -> Counters:
@@ -299,7 +323,7 @@ def run():
     mode = argv[0] if argv and argv[0] in ('instr', 'soak') else 'paired'
     if mode != 'paired':
         argv = argv[1:]
-    options = {'paired': ('pairs', 'frames', 'framing'), 'instr': ('lo', 'hi', 'repeats', 'framing'),
+    options = {'paired': ('pairs', 'frames', 'framing', 'warmup', 'seed', 'raw'), 'instr': ('lo', 'hi', 'repeats', 'framing'),
                'soak': ('passes', 'runs', 'zooms', 'framing', 'group', 'keys')}[mode]
     pos, opts, _ = cli(__doc__, (2, 3) if mode == 'soak' else (3, None), options, argv=argv)
     a, b, rest = pos[0], pos[1], pos[2:]

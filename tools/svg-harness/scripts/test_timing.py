@@ -1,11 +1,10 @@
 import io
-import json
 import math
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,11 +20,14 @@ class TimingTests(unittest.TestCase):
         return out.getvalue()
 
     def test_same_build_compares_independent_runs(self):
-        samples = [timing.Timing(ms, 1, 2, 3) for ms in (10, 11, 22, 20)]
-        with patch('timing.run_time', side_effect=samples):
+        def fake_worker(ms):
+            return nullcontext(lambda warmup: dict(wall={'median_ms': next(ms)}, encode={'median_ms': 1},
+                                                   cpu={'mean_ms': 2}, first_ms=3))
+
+        workers = [fake_worker(iter(values)) for values in ((0, 10, 20), (0, 11, 22))]
+        with patch('timing.build_binary', return_value='svg-harness'), patch('timing.worker', side_effect=workers):
             report = self.report(timing.paired, pairs=2)
-        self.assertIn('| x | 15.000 | 16.500', report)
-        self.assertIn('+10.0 .. +10.0', report)
+        self.assertIn('| x | wall | 15.0000 | 16.5000 | **+10.00** | +10.00 | +10.00 |', report)
 
     def test_missing_cycles_preserve_instruction_comparison(self):
         samples = [timing.Counters(n * 10**6, c) for n, c in [(1, 10), (5, 30), (2, None), (8, 40)]]
@@ -70,9 +72,9 @@ class TimingTests(unittest.TestCase):
             timing.comparison([])
 
     def test_cpu_excludes_startup(self):
-        output = json.dumps(dict(frames=3, wall=dict(median_ms=1), encode=dict(median_ms=.5),
-                                 first_ms=1000, user_s=1.5, sys_s=.25, cpu={'mean_ms': .125}))
-        self.assertEqual(timing.Timing.from_json(output).cpu_ms, .125)
+        output = dict(frames=3, wall=dict(median_ms=1), encode=dict(median_ms=.5),
+                      first_ms=1000, user_s=1.5, sys_s=.25, cpu={'mean_ms': .125})
+        self.assertEqual(timing.Timing.from_record(output).cpu_ms, .125)
 
     def test_empty_run_rejected_before_measurement(self):
         with self.assertRaises(ValueError):
