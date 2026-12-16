@@ -23,6 +23,7 @@ debug = true
 
 [dependencies]
 fnv = { version = "1.0.7" }
+foldhash = "0.2"
 rgb = "0.8.50"
 bytemuck = { version = "1.16", features = ["derive"] }
 imgref = "1.11.0"

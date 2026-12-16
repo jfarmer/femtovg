@@ -714,7 +714,8 @@ impl Commands {
 }
 
 pub struct GlyphAtlas {
-    pub rendered_glyphs: RefCell<FnvHashMap<RenderedGlyphId, Option<RenderedGlyph>>>,
+    pub rendered_glyphs:
+        RefCell<std::collections::HashMap<RenderedGlyphId, Option<RenderedGlyph>, foldhash::fast::FixedState>>,
     pub glyph_textures: RefCell<Vec<FontTexture>>,
     // Counts the frames drawn, for telling which textures the current one draws from.
     frame: std::cell::Cell<u64>,
