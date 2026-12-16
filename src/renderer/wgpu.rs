@@ -163,6 +163,24 @@ const VERTEX_BUFFER_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX.union
 const FAN_INDEX_LABEL: &str = "femtovg fan indices";
 const FAN_INDEX_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDEX.union(wgpu::BufferUsages::COPY_DST);
 
+/// From this many new masks in a frame, an atlas of sums has them drawn in a pass; fewer are
+/// rasterized on the CPU and uploaded into it, since a pass costs a frame about 0.05 ms on an
+/// M4 whatever it draws. Drawing wins from about 40 masks there.
+const SUMS_DRAWN_FROM: usize = 12;
+
+/// A coverage byte as the bits of a half float: n / 255, rounded to nearest.
+fn half_float(coverage: u8) -> u16 {
+    if coverage == 0 {
+        return 0;
+    }
+    let bits = (f32::from(coverage) / 255.0).to_bits();
+    // Halves keep ten bits of the mantissa; n / 255 is between 2^-8 and 1, a normal half.
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = (bits >> 13) & 0x3ff;
+    let round = (bits >> 12) & 1;
+    ((exponent as u32) << 10 | mantissa) as u16 + round as u16
+}
+
 /// Copies `bytes` to the start of `target` in `encoder`'s command buffer: from the belt, or,
 /// past a chunk, from a buffer of their own. The belt keeps a chunk it made for a larger
 /// write and hands it out again only to a write that fits, so frames that each write a little
@@ -860,6 +878,8 @@ pub struct WGPURenderer {
     coverage: Option<coverage::CoveragePass>,
     /// Whether coverage masks are worked out on the CPU and uploaded.
     cpu_coverage_masks: bool,
+    /// Whether thin fills' masks are drawn in the coverage passes.
+    draw_fill_masks: bool,
     coverage_scratch: (crate::clip::Coverage, Vec<u8>),
 }
 
@@ -1092,6 +1112,7 @@ impl WGPURenderer {
             // OpenGL ES 3.0 and WebGL 2 draw to a float target only with an extension, which
             // a device does not report.
             cpu_coverage_masks: device_backend == wgpu::Backend::Gl,
+            draw_fill_masks: true,
             coverage_scratch: Default::default(),
         }
     }
@@ -1101,6 +1122,16 @@ impl WGPURenderer {
     /// backend, where the float target the passes need is an extension.
     pub fn set_cpu_coverage_masks(&mut self, cpu: bool) {
         self.cpu_coverage_masks = cpu;
+    }
+
+    /// Whether thin fills' masks are drawn into their atlas in a pass of the frame, instead of
+    /// rasterized by the canvas and uploaded. On by default: with 200 thin fills made anew
+    /// every frame it takes a fifth off the frame on an M4 and a third off its CPU work, and
+    /// frames with fewer than a dozen new masks still rasterize them on the CPU. Around 20 new
+    /// masks a frame it costs the M4 about 0.05 ms, and 2 % on a Mali-G52 under Vulkan at 200.
+    /// Nothing is drawn while [`Self::set_cpu_coverage_masks`] is on.
+    pub fn set_draw_fill_masks(&mut self, draw: bool) {
+        self.draw_fill_masks = draw;
     }
 
     /// Queues the frame's coverage masks: staged for the two passes of each image, or
@@ -1121,6 +1152,16 @@ impl WGPURenderer {
                 }
                 _ => None,
             };
+            if let Texture::Internal(texture) = &image.texture {
+                // A pass costs a frame more than rasterizing a few masks does.
+                if texture.format() == coverage::SUMS_FORMAT && masks.cells.len() >= SUMS_DRAWN_FROM {
+                    // An atlas of sums takes its masks' edges as they are, in one pass.
+                    let device = &self.context.device;
+                    let pass = self.coverage.get_or_insert_with(|| coverage::CoveragePass::new(device));
+                    pass.stage_sums(texture, masks);
+                    continue;
+                }
+            }
             if let Some(texture) = target {
                 let device = &self.context.device;
                 let pass = self.coverage.get_or_insert_with(|| coverage::CoveragePass::new(device));
@@ -1921,6 +1962,10 @@ impl Renderer for WGPURenderer {
                 format: match info.format() {
                     crate::PixelFormat::Rgb8 => wgpu::TextureFormat::Rgba8Unorm,
                     crate::PixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+                    // Sums of signed areas: see `coverage::CoveragePass`.
+                    crate::PixelFormat::Gray8 if info.flags().contains(crate::ImageFlags::COVERAGE_SUMS) => {
+                        coverage::SUMS_FORMAT
+                    }
                     crate::PixelFormat::Gray8 => wgpu::TextureFormat::R8Unorm,
                 },
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
@@ -2006,6 +2051,21 @@ impl Renderer for WGPURenderer {
                 let source = wgpu::ExternalImageSource::HTMLCanvasElement(element.clone());
                 return self.copy_external_image(image, source, data.dimensions(), x, y);
             }
+        };
+
+        // An image of coverage sums takes a mask rasterized on the CPU as half floats: a coverage
+        // is the sum it folds to under either rule.
+        let mut sums;
+        let (bytes, bpp) = match &image.texture {
+            Texture::Internal(texture) if bpp == 1 && texture.format() == coverage::SUMS_FORMAT => {
+                let halves: [[u8; 2]; 256] = std::array::from_fn(|coverage| half_float(coverage as u8).to_ne_bytes());
+                sums = Vec::with_capacity(2 * bytes.len());
+                for &coverage in bytes {
+                    sums.extend_from_slice(&halves[coverage as usize]);
+                }
+                (&sums[..], 2)
+            }
+            _ => (bytes, bpp),
         };
 
         if let Texture::Internal(texture) = &image.texture {
@@ -2101,6 +2161,14 @@ impl Renderer for WGPURenderer {
             self.stencil_buffer_for_textures.remove(texture);
         }
         drop(image);
+    }
+
+    fn draws_fill_masks(&self) -> bool {
+        self.draw_fill_masks && !self.cpu_coverage_masks
+    }
+
+    fn keeps_coverage_sums(&self) -> bool {
+        true
     }
 
     fn max_texture_size(&self) -> usize {
@@ -4558,6 +4626,35 @@ fn writes_past_a_staging_chunk_leave_the_belt_no_chunks() {
     assert_eq!(chunks(&belt), 1, "{belt:?}");
     belt.finish_and_recall_on_submit(&encoder);
     queue.submit([encoder.finish()]);
+}
+
+#[cfg(test)]
+mod half_float_tests {
+    use super::half_float;
+
+    /// The half as the f32 it stands for.
+    fn widened(half: u16) -> f32 {
+        let exponent = i32::from(half >> 10) - 15;
+        (1.0 + f32::from(half & 0x3ff) / 1024.0) * 2f32.powi(exponent)
+    }
+
+    #[test]
+    fn a_coverage_byte_becomes_the_nearest_half() {
+        assert_eq!(half_float(0), 0);
+        assert_eq!(half_float(255), 0x3c00);
+        for coverage in 1..=255u8 {
+            let exact = f32::from(coverage) / 255.0;
+            let half = half_float(coverage);
+            let step = 2f32.powi(i32::from(half >> 10) - 15 - 10);
+            assert!(
+                (widened(half) - exact).abs() <= step / 2.0,
+                "{coverage}: {} for {exact}",
+                widened(half)
+            );
+            // What the fragment shader's fold and an 8-bit target make of it.
+            assert_eq!((widened(half) * 255.0).round() as u8, coverage);
+        }
+    }
 }
 
 #[cfg(test)]

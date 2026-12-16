@@ -735,6 +735,7 @@ where
         for image in self.clip_masks.end_frame() {
             self.images.remove(&mut self.renderer, image);
         }
+        self.fill_masks.set_drawn(self.renderer.draws_fill_masks());
         for image in self.fill_masks.end_frame() {
             self.images.remove(&mut self.renderer, image);
         }
@@ -2732,6 +2733,7 @@ where
         for image in self.clip_masks.end_frame() {
             self.images.remove(&mut self.renderer, image);
         }
+        self.fill_masks.set_drawn(self.renderer.draws_fill_masks());
         for image in self.fill_masks.end_frame() {
             self.images.remove(&mut self.renderer, image);
         }
@@ -2795,6 +2797,10 @@ pub struct RecordingRenderer {
     /// When true, each image stores the pixels of every RGBA or gray `update_image` call it
     /// receives.
     pub retain_image_updates: bool,
+    /// What [`Renderer::draws_fill_masks`] answers.
+    pub draws_fill_masks: bool,
+    /// Number of image updates that succeeded.
+    pub image_update_count: usize,
 }
 
 #[cfg(test)]
@@ -2880,6 +2886,10 @@ impl Renderer for RecordingRenderer {
 
     fn screenshot(&mut self) -> Result<imgref::ImgVec<rgb::RGBA8>, ErrorKind> {
         Ok(imgref::ImgVec::new(Vec::new(), 0, 0))
+    }
+
+    fn draws_fill_masks(&self) -> bool {
+        self.draws_fill_masks
     }
 
     fn max_texture_size(&self) -> usize {
@@ -3417,6 +3427,7 @@ fn fill_text_selects_atlas_or_path_rendering() {
             GlyphTexture::None => false,
             GlyphTexture::AlphaMask(id) => Some(id) != fill_masks,
             GlyphTexture::ColorTexture(_) => true,
+            GlyphTexture::CoverageSums { .. } => false,
         });
         let filled_outlines = commands.iter().any(|c| match c.glyph_texture {
             GlyphTexture::None => matches!(
@@ -3425,6 +3436,7 @@ fn fill_text_selects_atlas_or_path_rendering() {
             ),
             GlyphTexture::AlphaMask(id) => Some(id) == fill_masks,
             GlyphTexture::ColorTexture(_) => false,
+            GlyphTexture::CoverageSums { image, .. } => Some(image) == fill_masks,
         });
 
         match expect {

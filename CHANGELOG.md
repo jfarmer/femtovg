@@ -9,6 +9,17 @@ All notable changes to this project will be documented in this file.
   choose between drawing glyph masks on the GPU and rasterizing them on the CPU.
   An application on WGPU's OpenGL backend whose adapter reports `R16Float` as a
   blendable render target can turn the GPU passes on with it.
+- `Renderer::draws_fill_masks` tells a canvas whether to send its thin fills'
+  masks as `CommandType::CoverageMasks` for the renderer to draw; the default is
+  `false`. WGPU draws them (`WGPURenderer::set_draw_fill_masks(false)` turns it
+  off), and rasterizes on the CPU in frames with fewer than a dozen new masks,
+  where a pass would cost more than it saves. A renderer whose
+  `Renderer::keeps_coverage_sums` is true gets the masks' atlas as an image with
+  `ImageFlags::COVERAGE_SUMS` and draws from it with
+  `GlyphTexture::CoverageSums`: WGPU keeps the sums in a half-float atlas, writes
+  a frame's masks in one pass and folds them by the fill rule where a fill reads
+  them. Custom renderers that match on `GlyphTexture` need an arm for the new
+  variant.
 - `Paint::set_image_transform` / `with_image_transform`: an image paint carries
   an affine transform from its own coordinate space into user space, applied
   before the canvas transform, as `set_gradient_transform` does for gradients.
@@ -33,6 +44,10 @@ All notable changes to this project will be documented in this file.
   OpenGL 3.3 with instanced draws), and rasterized on the CPU and uploaded
   elsewhere. A stroked glyph's mask is clipped to its atlas cell, so a miter no
   longer shows in a neighbouring glyph.
+- The OpenGL renderer draws thin fills' coverage masks in the same draws as the
+  frame's glyph masks, where it draws those, instead of having them rasterized on
+  the CPU and uploaded: a frame whose thin fills move no longer uploads into the
+  atlas it has just drawn from, and the canvas keeps no copy of that atlas.
 - Glyph mask textures take one byte a texel instead of four, and the atlas keeps
   16 of them (4 MiB): past that, the texture drawn from longest ago starts over.
   The atlas no longer grows without bound while text is zoomed. A frame that
