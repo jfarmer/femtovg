@@ -108,8 +108,8 @@ pub enum RenderMode {
 pub struct RenderedGlyphId {
     glyph_index: u16,
     font_id: FontId,
-    size: u32,
-    line_width: u32,
+    size: AtlasSize,
+    line_width: AtlasSize,
     render_mode: RenderMode,
     subpixel_location: i8,
     // A hash of the run's variation coordinates and the canvas's device pixel ratio, which sets the
@@ -117,6 +117,12 @@ pub struct RenderedGlyphId {
     run_hash: u64,
     // The text's color, for a glyph with a color layer that takes it (COLR palette index 0xFFFF).
     foreground: Option<[u8; 3]>,
+}
+
+impl RenderedGlyphId {
+    fn subpixel_x(&self) -> f32 {
+        f32::from(self.subpixel_location) / f32::from(SUBPIXEL_STEPS)
+    }
 }
 
 /// The part of a glyph's key that is the same for the whole run, hashed once for the run.
@@ -133,39 +139,17 @@ fn run_hash(normalized_coords: &[i16], device_px_ratio: f32) -> u64 {
 /// holds at most 64 sizes of a glyph per pixel of size.
 const ATLAS_STEPS_PER_PX: f32 = 64.0;
 
-/// A glyph size or stroke width as the atlas keys it: in steps of 1/ATLAS_STEPS_PER_PX px,
-/// rounded. NaN, negative and -0 values are 0.
-fn atlas_steps(value: f32) -> u32 {
-    let steps = (value * ATLAS_STEPS_PER_PX).round();
-    if steps > 0.0 {
-        steps as u32
-    } else {
-        0
-    }
-}
+/// A font size or stroke width in 64ths of a pixel.
+#[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
+struct AtlasSize(u32);
 
-impl RenderedGlyphId {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        glyph_index: u16,
-        font_id: FontId,
-        size: u32,
-        line_width: u32,
-        mode: RenderMode,
-        subpixel_location: i8,
-        run_hash: u64,
-        foreground: Option<[u8; 3]>,
-    ) -> Self {
-        Self {
-            glyph_index,
-            font_id,
-            size,
-            line_width,
-            render_mode: mode,
-            subpixel_location,
-            run_hash,
-            foreground,
-        }
+impl AtlasSize {
+    fn new(px: f32) -> Self {
+        Self((px * ATLAS_STEPS_PER_PX).round() as u32)
+    }
+
+    fn pixels(self) -> f32 {
+        self.0 as f32 / ATLAS_STEPS_PER_PX
     }
 }
 
@@ -255,22 +239,94 @@ fn bitmap_side(units: f32, scale: f32) -> u32 {
     (units * scale).round().max(1.0) as u32
 }
 
+/// Oversized bitmaps are rasterized at a smaller size and drawn at the requested size.
+#[derive(Copy, Clone)]
+struct RasterSize {
+    display: f32,
+    raster: f32,
+}
+
+impl RasterSize {
+    fn native(display: f32) -> Self {
+        Self {
+            display,
+            raster: display,
+        }
+    }
+
+    fn new(display: f32, font: &Font, bitmap: Option<&font::GlyphMetrics>) -> Self {
+        let longest = bitmap.map_or(0.0, |m| m.width.max(m.height) * font.scale(display));
+        if longest > MAX_GLYPH_SIDE as f32 {
+            // Leave a texel for rounding up at the cell boundary.
+            Self {
+                display,
+                raster: display * (MAX_GLYPH_SIDE - 1) as f32 / longest,
+            }
+        } else {
+            Self::native(display)
+        }
+    }
+
+    fn scaled(self) -> bool {
+        self.raster != self.display
+    }
+
+    // For a scaled copy take the largest strike, which supplied the metrics.
+    fn requested_ppem(self) -> Option<u16> {
+        (!self.scaled()).then(|| self.raster.ceil() as u16)
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct RenderedGlyph {
-    texture_index: usize,
-    width: u32,
-    height: u32,
-    bearing_x: f32,
-    bearing_y: f32,
-    atlas_x: u32,
-    atlas_y: u32,
-    color_glyph: bool,
-    // The width and height of one atlas texel when the glyph is drawn, in pixels at the font
-    // size. Both are 1, except for a bitmap glyph that is drawn from a smaller copy.
-    texel_size: [f32; 2],
-    // For a bitmap glyph drawn at its size: its bottom left corner from the glyph's origin, in
-    // pixels right and down. The quad snaps this corner to a whole pixel, as CoreText does.
-    bitmap_origin: Option<[f32; 2]>,
+    texture_index: u32,
+    width: u16,
+    height: u16,
+    atlas_x: u16,
+    atlas_y: u16,
+    draw_mode: GlyphDrawMode,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum GlyphDrawMode {
+    Mask { bearing: [f32; 2] },
+    // Snap the bitmap's bottom left corner to whole pixels as CoreText does.
+    SnappedColor { origin: [f32; 2] },
+    // Color images use unit texels unless scaled to the original glyph’s extent.
+    Color { bearing: [f32; 2], texel_size: [f32; 2] },
+}
+
+impl GlyphDrawMode {
+    fn from_bitmap(metrics: &font::GlyphMetrics, scale: f32, size: [u32; 2], scaled: bool) -> Self {
+        if scaled {
+            Self::Color {
+                bearing: [metrics.bearing_x * scale, metrics.bearing_y * scale],
+                texel_size: [
+                    metrics.width * scale / size[0] as f32,
+                    metrics.height * scale / size[1] as f32,
+                ],
+            }
+        } else {
+            Self::SnappedColor {
+                origin: [metrics.bearing_x * scale, (metrics.height - metrics.bearing_y) * scale],
+            }
+        }
+    }
+}
+
+impl RenderedGlyph {
+    fn new(index: usize, (x, y): (usize, usize), [width, height]: [u32; 2], draw_mode: GlyphDrawMode) -> Self {
+        // The sampled rectangle excludes the margin and fits inside one texture.
+        const { assert!(TEXTURE_SIZE <= u16::MAX as usize) };
+        Self {
+            texture_index: u32::try_from(index).expect("each texture occupies a slot in ImageStore"),
+            atlas_x: (x + GLYPH_MARGIN as usize) as u16,
+            atlas_y: (y + GLYPH_MARGIN as usize) as u16,
+            width: (width - 2 * GLYPH_MARGIN) as u16,
+            height: (height - 2 * GLYPH_MARGIN) as u16,
+            draw_mode,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -278,19 +334,35 @@ pub struct FontTexture {
     pub atlas: Atlas,
     pub(crate) image_id: ImageId,
     // A glyph was drawn from the texture since GlyphAtlas::retain_drawn() last ran.
-    drawn: std::cell::Cell<bool>,
-    // Whether the texture holds color glyphs, four bytes a texel, or masks, one byte.
-    color: bool,
-    // The frame that last drew a glyph from the texture.
-    last_used: u64,
-    // The glyphs in the texture, forgotten when it starts over.
-    glyphs: Vec<RenderedGlyphId>,
+    drawn: bool,
+    // Only mask textures are recycled individually.
+    mask: Option<MaskUsage>,
     // A cell the texture had no room for: it has none for one as wide and as tall either,
     // which saves walking a full texture's skyline for every new glyph.
     refused: Option<(usize, usize)>,
 }
 
+#[derive(Debug)]
+struct MaskUsage {
+    last_used: u64,
+    glyphs: Vec<RenderedGlyphId>,
+}
+
 impl FontTexture {
+    fn eviction_candidate(textures: &[Self], frame: u64) -> Option<usize> {
+        if textures.iter().filter(|t| t.mask.is_some()).count() < MASK_TEXTURES_KEPT {
+            return None;
+        }
+        // A texture used by this frame must stay intact until its draws have run.
+        textures
+            .iter()
+            .enumerate()
+            .filter_map(|(index, texture)| Some((index, texture.mask.as_ref()?.last_used)))
+            .filter(|&(_, last_used)| last_used < frame)
+            .min_by_key(|&(_, last_used)| last_used)
+            .map(|(index, _)| index)
+    }
+
     fn add_rect(&mut self, width: usize, height: usize) -> Option<(usize, usize)> {
         if self.refused.is_some_and(|(w, h)| width >= w && height >= h) {
             return None;
@@ -657,30 +729,18 @@ impl GlyphAtlas {
         // The atlas keys sizes and widths in steps. Every glyph is rasterized
         // and placed at the size and width of its key: a key then stands for one image, whichever
         // size in its step was drawn first. A fill ignores the width.
-        let size_key = atlas_steps(font_size);
-        let width_key = if mode == RenderMode::Stroke {
-            atlas_steps(line_width)
-        } else {
-            0
-        };
-        // Under half a step a glyph covers less than 1/255 of a pixel.
-        if size_key == 0 {
+        let size = AtlasSize::new(font_size);
+        if size.0 == 0 {
             return Ok(GlyphDrawCommands::default());
         }
-        let font_size = size_key as f32 / ATLAS_STEPS_PER_PX;
-        let line_width = width_key as f32 / ATLAS_STEPS_PER_PX;
+        let width = AtlasSize::new(if mode == RenderMode::Stroke { line_width } else { 0.0 });
+        let line_width_offset = (width.pixels() / 2.0).ceil();
         let run_hash = run_hash(normalized_coords, canvas.device_px_ratio);
 
         let mut alpha_cmd_map = FnvHashMap::default();
         let mut color_cmd_map = FnvHashMap::default();
         // The masks of the run's new glyphs, by the texture they are written to.
         let mut masks = FnvHashMap::default();
-
-        let line_width_offset = if mode == RenderMode::Stroke {
-            (line_width / 2.0).ceil()
-        } else {
-            0.0
-        };
 
         let mut add_glyph = |canvas: &mut Canvas<T>,
                              masks: &mut FnvHashMap<ImageId, CoverageMasks>,
@@ -696,20 +756,19 @@ impl GlyphAtlas {
                 subpixel_location = 0;
             }
 
-            // Only a glyph drawn in the text's color gets one
-            // entry for each color.
+            // Only a glyph drawn in the text's color gets one entry for each color.
             let foreground = foreground.filter(|_| font.uses_text_color(glyph.glyph_id));
 
-            let id = RenderedGlyphId::new(
-                glyph.glyph_id,
+            let id = RenderedGlyphId {
+                glyph_index: glyph.glyph_id,
                 font_id,
-                size_key,
-                width_key,
-                mode,
+                size,
+                line_width: width,
+                render_mode: mode,
                 subpixel_location,
                 run_hash,
                 foreground,
-            );
+            };
 
             // Placing a glyph can start a texture over and forget the glyphs in it, so the
             // glyphs are not borrowed across it.
@@ -717,22 +776,11 @@ impl GlyphAtlas {
             let rendered = match known {
                 Some(rendered) => rendered,
                 None => {
-                    let placed = self.place_glyph(
-                        canvas,
-                        font_size,
-                        line_width,
-                        mode,
-                        font,
-                        font_face,
-                        glyph.glyph_id,
-                        f32::from(subpixel_location) / f32::from(SUBPIXEL_STEPS),
-                        normalized_coords,
-                        foreground,
-                        masks,
-                    )?;
+                    let placed = self.place_glyph(canvas, font, font_face, &id, normalized_coords, masks)?;
                     if let Some(rendered) = &placed {
-                        if let Some(texture) = self.glyph_textures.borrow_mut().get_mut(rendered.texture_index) {
-                            texture.glyphs.push(id);
+                        let mut textures = self.glyph_textures.borrow_mut();
+                        if let Some(mask) = &mut textures[rendered.texture_index as usize].mask {
+                            mask.glyphs.push(id);
                         }
                     }
                     self.rendered_glyphs.borrow_mut().insert(id, placed);
@@ -744,42 +792,44 @@ impl GlyphAtlas {
                 return Ok(());
             };
 
-            if let Some(texture) = self.glyph_textures.borrow_mut().get_mut(rendered.texture_index) {
-                texture.last_used = self.frame.get();
-                texture.drawn.set(true);
+            if let Some(texture) = self
+                .glyph_textures
+                .borrow_mut()
+                .get_mut(rendered.texture_index as usize)
+            {
+                texture.drawn = true;
+                if let Some(mask) = &mut texture.mask {
+                    mask.last_used = self.frame.get();
+                }
                 let image_id = texture.image_id;
                 let size = texture.atlas.size();
                 let itw = 1.0 / size.0 as f32;
                 let ith = 1.0 / size.1 as f32;
 
-                let cmd_map = if rendered.color_glyph {
-                    &mut color_cmd_map
-                } else {
-                    &mut alpha_cmd_map
-                };
-
-                let cmd = cmd_map.entry(rendered.texture_index).or_insert_with(|| DrawCommand {
-                    image_id,
-                    quads: Vec::new(),
-                });
-
                 let mut q = Quad::default();
 
-                let line_width_offset = if rendered.color_glyph { 0. } else { line_width_offset };
-
-                let [texel_width, texel_height] = rendered.texel_size;
-                if let Some([origin_x, origin_y]) = rendered.bitmap_origin {
-                    // The bitmap keeps its whole size and its bottom left corner goes to the
-                    // nearest pixel corner, a tie to the right and up as CoreText rounds it.
-                    let bottom = (glyph.y.round() + origin_y - 0.5).ceil();
-                    q.x0 = left + (origin_x + 0.5).floor() - GLYPH_PADDING as f32;
-                    q.y0 = bottom - (rendered.height - GLYPH_PADDING) as f32;
-                } else {
-                    q.x0 = left + rendered.bearing_x - (line_width_offset + GLYPH_PADDING as f32) * texel_width;
-                    q.y0 = glyph.y.round()
-                        - rendered.bearing_y
-                        - (line_width_offset + GLYPH_PADDING as f32) * texel_height;
-                }
+                let (cmd_map, [texel_width, texel_height]) = match rendered.draw_mode {
+                    GlyphDrawMode::Mask { bearing: [x, y] } => {
+                        let offset = line_width_offset + GLYPH_PADDING as f32;
+                        q.x0 = left + x - offset;
+                        q.y0 = glyph.y.round() - y - offset;
+                        (&mut alpha_cmd_map, [1.0, 1.0])
+                    }
+                    GlyphDrawMode::SnappedColor { origin: [x, y] } => {
+                        let bottom = (glyph.y.round() + y - 0.5).ceil();
+                        q.x0 = left + (x + 0.5).floor() - GLYPH_PADDING as f32;
+                        q.y0 = bottom - (u32::from(rendered.height) - GLYPH_PADDING) as f32;
+                        (&mut color_cmd_map, [1.0, 1.0])
+                    }
+                    GlyphDrawMode::Color {
+                        bearing: [x, y],
+                        texel_size,
+                    } => {
+                        q.x0 = left + x - GLYPH_PADDING as f32 * texel_size[0];
+                        q.y0 = glyph.y.round() - y - GLYPH_PADDING as f32 * texel_size[1];
+                        (&mut color_cmd_map, texel_size)
+                    }
+                };
                 q.x1 = q.x0 + rendered.width as f32 * texel_width;
                 q.y1 = q.y0 + rendered.height as f32 * texel_height;
 
@@ -788,6 +838,12 @@ impl GlyphAtlas {
                 q.s1 = (rendered.atlas_x + rendered.width) as f32 * itw;
                 q.t1 = (rendered.atlas_y + rendered.height) as f32 * ith;
 
+                let cmd = cmd_map
+                    .entry(rendered.texture_index as usize)
+                    .or_insert_with(|| DrawCommand {
+                        image_id,
+                        quads: Vec::new(),
+                    });
                 cmd.quads.push(q);
             }
 
@@ -813,58 +869,34 @@ impl GlyphAtlas {
     // added to `masks`, which the caller queues as one command for each texture. This
     // function does not change the canvas state or render target.
     // Returns Ok(None) if there exists no path or image for the glyph in the font (missing glyph).
-    #[allow(clippy::too_many_arguments)]
     fn place_glyph<T: Renderer>(
         &self,
         canvas: &mut Canvas<T>,
-        font_size: f32,
-        line_width: f32,
-        mode: RenderMode,
         font: &Font,
         font_face: &font::FontFaceRef<'_>,
-        glyph_id: u16,
-        subpixel_x: f32,
+        id: &RenderedGlyphId,
         normalized_coords: &[i16],
-        _foreground: Option<[u8; 3]>,
         masks: &mut FnvHashMap<ImageId, CoverageMasks>,
     ) -> Result<Option<RenderedGlyph>, ErrorKind> {
+        let glyph_id = id.glyph_index;
+        let font_size = id.size.pixels();
+        let line_width = id.line_width.pixels();
+        let mode = id.render_mode;
         let (bitmap_glyph, maybe_glyph_metrics) = font
             .glyph(font_face, glyph_id, normalized_coords)
             .map_or((false, None), |g| (g.path.is_none(), Some(g.metrics.clone())));
 
-        // If a bitmap glyph doesn't fit the atlas at font_size, rasterize a smaller copy of it,
-        // which render_atlas() scales up by its texel_size. Aim one texel below MAX_GLYPH_SIDE
-        // because f32 rounding can land just above the aim and the cell size below rounds up.
-        let longest_bitmap_side = maybe_glyph_metrics
-            .as_ref()
-            .filter(|_| bitmap_glyph)
-            .map_or(0.0, |metrics| metrics.width.max(metrics.height) * font.scale(font_size));
-        let raster_size = if longest_bitmap_side > MAX_GLYPH_SIDE as f32 {
-            font_size * (MAX_GLYPH_SIDE - 1) as f32 / longest_bitmap_side
-        } else {
-            font_size
-        };
+        let bitmap = maybe_glyph_metrics.as_ref().filter(|_| bitmap_glyph);
+        let size = RasterSize::new(font_size, font, bitmap);
 
         #[cfg(feature = "swash")]
         if mode == RenderMode::Fill || bitmap_glyph {
-            if let Some(metrics) = maybe_glyph_metrics.as_ref().filter(|_| bitmap_glyph) {
-                if let Some(result) =
-                    self.place_bitmap_swash(canvas, font, metrics, font_size, raster_size, glyph_id)?
-                {
+            if let Some(metrics) = bitmap {
+                if let Some(result) = self.place_bitmap_swash(canvas, font, metrics, size, glyph_id)? {
                     return Ok(Some(result));
                 }
             }
-            if let Some(result) = self.render_glyph_swash(
-                canvas,
-                font,
-                font_size,
-                raster_size,
-                mode,
-                glyph_id,
-                subpixel_x,
-                normalized_coords,
-                _foreground,
-            )? {
+            if let Some(result) = self.render_glyph_swash(canvas, font, id, size, normalized_coords)? {
                 return Ok(Some(result));
             }
         }
@@ -872,16 +904,12 @@ impl GlyphAtlas {
         let padding = GLYPH_PADDING + GLYPH_MARGIN;
 
         let (glyph_representation, glyph_metrics, scale) = {
-            let scale = font.scale(raster_size);
+            let scale = font.scale(size.raster);
             // A smaller copy is made from the largest strike, which the cell below is sized from.
             // Otherwise the bitmap comes from the smallest strike that is not below its size, as
             // FreeType and Skia choose it (Android, Linux). CoreText rounds the size first, so from
             // a strike's size to half a pixel above it, it takes that strike where this takes the next.
-            let pixels_per_em = if raster_size == font_size {
-                raster_size.ceil() as u16
-            } else {
-                u16::MAX
-            };
+            let pixels_per_em = size.requested_ppem().unwrap_or(u16::MAX);
 
             if let (Some(glyph_representation), Some(glyph_metrics)) = (
                 font.glyph_rendering_representation(font_face, glyph_id, pixels_per_em, normalized_coords),
@@ -909,7 +937,7 @@ impl GlyphAtlas {
         // An outline is drawn its subpixel offset right of the cell's origin, as swash draws it;
         // the cell takes one more column for the shifted ink.
         let shift = match glyph_representation {
-            GlyphRendering::RenderAsPath(_) => subpixel_x,
+            GlyphRendering::RenderAsPath(_) => id.subpixel_x(),
             #[cfg(feature = "image-loading")]
             GlyphRendering::RenderAsImage(_) => 0.0,
         };
@@ -934,37 +962,20 @@ impl GlyphAtlas {
         let rendered_bearing_x = (glyph_metrics.bearing_x * scale).round();
         let rendered_bearing_y = (glyph_metrics.bearing_y * scale).round();
 
-        // A smaller copy is drawn where the bitmap is at font_size, and its glyph_width by
-        // glyph_height texels are scaled to the bitmap's size there.
-        let (bearing_x, bearing_y, texel_size) = if raster_size == font_size {
-            (rendered_bearing_x, rendered_bearing_y, [1.0, 1.0])
-        } else {
-            let font_scale = font.scale(font_size);
-            (
-                glyph_metrics.bearing_x * font_scale,
-                glyph_metrics.bearing_y * font_scale,
-                [
-                    glyph_metrics.width * font_scale / glyph_width as f32,
-                    glyph_metrics.height * font_scale / glyph_height as f32,
-                ],
+        let draw_mode = if color_glyph {
+            GlyphDrawMode::from_bitmap(
+                &glyph_metrics,
+                font.scale(font_size),
+                [glyph_width, glyph_height],
+                size.scaled(),
             )
+        } else {
+            GlyphDrawMode::Mask {
+                bearing: [rendered_bearing_x, rendered_bearing_y],
+            }
         };
 
-        let rendered_glyph = RenderedGlyph {
-            width: width - 2 * GLYPH_MARGIN,
-            height: height - 2 * GLYPH_MARGIN,
-            bearing_x,
-            bearing_y,
-            atlas_x: dst_x as u32 + GLYPH_MARGIN,
-            atlas_y: dst_y as u32 + GLYPH_MARGIN,
-            texture_index: dst_index,
-            color_glyph,
-            texel_size,
-            bitmap_origin: (color_glyph && raster_size == font_size).then_some([
-                glyph_metrics.bearing_x * scale,
-                (glyph_metrics.height - glyph_metrics.bearing_y) * scale,
-            ]),
-        };
+        let rendered_glyph = RenderedGlyph::new(dst_index, (dst_x, dst_y), [width, height], draw_mode);
 
         match glyph_representation {
             GlyphRendering::RenderAsPath(path) => {
@@ -1009,10 +1020,10 @@ impl GlyphAtlas {
             #[cfg(feature = "image-loading")]
             GlyphRendering::RenderAsImage(image_buffer) => {
                 // The image fills the cell inside its padding, which stays blank.
-                let target_x = (rendered_glyph.atlas_x + GLYPH_PADDING) as usize;
-                let target_y = (rendered_glyph.atlas_y + GLYPH_PADDING) as usize;
-                let target_width = (rendered_glyph.width - 2 * GLYPH_PADDING) as usize;
-                let target_height = (rendered_glyph.height - 2 * GLYPH_PADDING) as usize;
+                let target_x = dst_x + padding as usize;
+                let target_y = dst_y + padding as usize;
+                let target_width = glyph_width as usize;
+                let target_height = glyph_height as usize;
 
                 // The atlas holds premultiplied colors; a decoded image is not premultiplied.
                 // Premultiplied before the resize, a transparent texel's color stays out of it.
@@ -1043,8 +1054,7 @@ impl GlyphAtlas {
         canvas: &mut Canvas<T>,
         font: &Font,
         metrics: &font::GlyphMetrics,
-        font_size: f32,
-        raster_size: f32,
+        size: RasterSize,
         glyph_id: u16,
     ) -> Result<Option<RenderedGlyph>, ErrorKind> {
         use swash::scale::{image::Content, StrikeWith};
@@ -1056,10 +1066,9 @@ impl GlyphAtlas {
         // The smallest strike that is not below the size, as FreeType and Skia choose it (see
         // place_glyph); a smaller copy is made from the largest.
         let strikes = font_ref.color_strikes();
-        let strike = if raster_size == font_size {
-            strikes.find_by_nearest_ppem(raster_size.ceil() as u16, glyph_id)
-        } else {
-            strikes.find_by_largest_ppem(glyph_id)
+        let strike = match size.requested_ppem() {
+            Some(ppem) => strikes.find_by_nearest_ppem(ppem, glyph_id),
+            None => strikes.find_by_largest_ppem(glyph_id),
         };
         // At the strike's own size swash decodes the bitmap as it is.
         let strike_bitmap = strike.and_then(|strike| {
@@ -1076,7 +1085,7 @@ impl GlyphAtlas {
             return Ok(None);
         };
 
-        let scale = font.scale(raster_size);
+        let scale = font.scale(size.raster);
         let glyph_width = bitmap_side(metrics.width, scale);
         let glyph_height = bitmap_side(metrics.height, scale);
         let padding = GLYPH_PADDING + GLYPH_MARGIN;
@@ -1115,30 +1124,15 @@ impl GlyphAtlas {
         canvas.update_image(dst_image_id, crate::image::ImageSource::from(img), target.0, target.1)?;
 
         // A smaller copy is drawn where the bitmap is at font_size, scaled to its size there.
-        let font_scale = font.scale(font_size);
-        let (texel_size, bitmap_origin) = if raster_size == font_size {
-            let origin = [metrics.bearing_x * scale, (metrics.height - metrics.bearing_y) * scale];
-            ([1.0, 1.0], Some(origin))
-        } else {
-            let texel_size = [
-                metrics.width * font_scale / glyph_width as f32,
-                metrics.height * font_scale / glyph_height as f32,
-            ];
-            (texel_size, None)
-        };
+        let font_scale = font.scale(size.display);
+        let draw_mode = GlyphDrawMode::from_bitmap(metrics, font_scale, [glyph_width, glyph_height], size.scaled());
 
-        Ok(Some(RenderedGlyph {
-            texture_index: dst_index,
-            width: alloc_width - 2 * GLYPH_MARGIN,
-            height: alloc_height - 2 * GLYPH_MARGIN,
-            bearing_x: metrics.bearing_x * font_scale,
-            bearing_y: metrics.bearing_y * font_scale,
-            atlas_x: dst_x as u32 + GLYPH_MARGIN,
-            atlas_y: dst_y as u32 + GLYPH_MARGIN,
-            color_glyph: true,
-            texel_size,
-            bitmap_origin,
-        }))
+        Ok(Some(RenderedGlyph::new(
+            dst_index,
+            (dst_x, dst_y),
+            [alloc_width, alloc_height],
+            draw_mode,
+        )))
     }
 
     #[cfg(feature = "swash")]
@@ -1146,17 +1140,14 @@ impl GlyphAtlas {
         &self,
         canvas: &mut Canvas<T>,
         font: &Font,
-        font_size: f32,
-        raster_size: f32,
-        mode: RenderMode,
-        glyph_id: u16,
-        subpixel_x: f32,
+        id: &RenderedGlyphId,
+        size: RasterSize,
         normalized_coords: &[i16],
-        foreground: Option<[u8; 3]>,
     ) -> Result<Option<RenderedGlyph>, ErrorKind> {
         use swash::scale::{Render, Source, StrikeWith};
         use swash::zeno::Format;
 
+        let glyph_id = id.glyph_index;
         let font_ref = match font.swash_font_ref() {
             Some(f) => f,
             None => return Ok(None),
@@ -1164,7 +1155,7 @@ impl GlyphAtlas {
 
         // A smaller copy is made from the largest strike, which raster_size is estimated from. The
         // strike nearest raster_size can cover more of the em, and then its copy would not fit.
-        let strike = if raster_size == font_size {
+        let strike = if !size.scaled() {
             StrikeWith::BestFit
         } else {
             StrikeWith::LargestSize
@@ -1174,7 +1165,7 @@ impl GlyphAtlas {
             let mut scale_context = self.swash_scale_context.borrow_mut();
             let scaler_builder = scale_context
                 .builder(font_ref)
-                .size(raster_size)
+                .size(size.raster)
                 .hint(true)
                 .normalized_coords(normalized_coords);
             let mut scaler = scaler_builder.build();
@@ -1183,10 +1174,10 @@ impl GlyphAtlas {
             let mut render = Render::new(&sources);
             render
                 .format(Format::Alpha)
-                .offset(swash::zeno::Vector::new(subpixel_x, 0.0));
+                .offset(swash::zeno::Vector::new(id.subpixel_x(), 0.0));
             // Color layers that use the text's color get it opaque: the paint's alpha applies when
             // the glyph is drawn. Without it swash draws them grey.
-            if let Some([r, g, b]) = foreground {
+            if let Some([r, g, b]) = id.foreground {
                 render.default_color([r, g, b, 255]);
             }
             render.render(&mut scaler, glyph_id)
@@ -1200,7 +1191,7 @@ impl GlyphAtlas {
 
         // swash cannot stroke, so a stroke takes only a color image from it. The atlas would draw
         // a mask as a shifted fill (e.g., the outline of a glyph whose bitmap does not decode).
-        if mode == RenderMode::Stroke && image.content != swash::scale::image::Content::Color {
+        if id.render_mode == RenderMode::Stroke && image.content != swash::scale::image::Content::Color {
             return Ok(None);
         }
 
@@ -1209,21 +1200,11 @@ impl GlyphAtlas {
         // Only a color bitmap is drawn from a smaller copy. Anything else that swash draws for a
         // bitmap glyph (e.g., the outline of a glyph whose bitmap does not decode) is rasterized
         // at font_size.
-        if raster_size != font_size && !is_color {
-            return self.render_glyph_swash(
-                canvas,
-                font,
-                font_size,
-                font_size,
-                mode,
-                glyph_id,
-                subpixel_x,
-                normalized_coords,
-                foreground,
-            );
+        if size.scaled() && !is_color {
+            return self.render_glyph_swash(canvas, font, id, RasterSize::native(size.display), normalized_coords);
         }
 
-        let (bearing_x, bearing_y, texel_size) = if raster_size == font_size {
+        let (bearing_x, bearing_y, texel_size) = if !size.scaled() {
             (image.placement.left as f32, image.placement.top as f32, [1.0, 1.0])
         } else {
             // swash rounds the copy's placement and size down to whole texels, and drawing the copy
@@ -1246,7 +1227,7 @@ impl GlyphAtlas {
             let Some(strike_bitmap) = strike_bitmap else {
                 return Ok(None);
             };
-            let scale = font_size / f32::from(ppem);
+            let scale = size.display / f32::from(ppem);
             let placement = strike_bitmap.placement;
             (
                 placement.left as f32 * scale,
@@ -1313,18 +1294,18 @@ impl GlyphAtlas {
             let img = imgref::Img::new(&pixels[..], padded_width, padded_height);
             canvas.update_image(dst_image_id, crate::image::ImageSource::from(img), target_x, target_y)?;
         }
-        Ok(Some(RenderedGlyph {
-            texture_index: dst_index,
-            width: alloc_width - 2 * GLYPH_MARGIN,
-            height: alloc_height - 2 * GLYPH_MARGIN,
-            bearing_x,
-            bearing_y,
-            atlas_x: dst_x as u32 + GLYPH_MARGIN,
-            atlas_y: dst_y as u32 + GLYPH_MARGIN,
-            color_glyph: is_color,
-            texel_size,
-            bitmap_origin: None,
-        }))
+        let bearing = [bearing_x, bearing_y];
+        let draw_mode = if is_color {
+            GlyphDrawMode::Color { bearing, texel_size }
+        } else {
+            GlyphDrawMode::Mask { bearing }
+        };
+        Ok(Some(RenderedGlyph::new(
+            dst_index,
+            (dst_x, dst_y),
+            [alloc_width, alloc_height],
+            draw_mode,
+        )))
     }
 
     // Returns (texture index, image id, glyph padding box) of a cell in a texture of masks or
@@ -1341,7 +1322,7 @@ impl GlyphAtlas {
         let found = glyph_textures
             .iter_mut()
             .enumerate()
-            .filter(|(_, texture)| texture.color == color)
+            .filter(|(_, texture)| texture.mask.is_none() == color)
             .find_map(|(index, texture)| {
                 texture
                     .add_rect(width, height)
@@ -1354,24 +1335,22 @@ impl GlyphAtlas {
             return Err(ErrorKind::FontSizeTooLargeForAtlas);
         }
 
-        // With enough mask textures already, the one drawn from longest ago starts over,
-        // unless this frame draws from them all: what a frame has queued stays as it is.
         let frame = self.frame.get();
-        let masks = glyph_textures.iter().filter(|texture| !texture.color).count();
-        let oldest = glyph_textures
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, texture)| !texture.color && texture.last_used < frame)
-            .min_by_key(|(_, texture)| texture.last_used)
-            .filter(|_| !color && masks >= MASK_TEXTURES_KEPT);
-        if let Some((index, texture)) = oldest {
+        let victim = if color {
+            None
+        } else {
+            FontTexture::eviction_candidate(&glyph_textures, frame)
+        };
+        if let Some(index) = victim {
+            let texture = &mut glyph_textures[index];
+            let mask = texture.mask.as_mut().expect("only mask textures are recycled");
             let mut rendered_glyphs = self.rendered_glyphs.borrow_mut();
-            for glyph in texture.glyphs.drain(..) {
+            for glyph in mask.glyphs.drain(..) {
                 rendered_glyphs.remove(&glyph);
             }
             texture.atlas.reset(TEXTURE_SIZE, TEXTURE_SIZE);
             texture.refused = None;
-            texture.last_used = frame;
+            mask.last_used = frame;
             let loc = texture
                 .atlas
                 .add_rect(width, height)
@@ -1408,10 +1387,11 @@ impl GlyphAtlas {
         glyph_textures.push(FontTexture {
             atlas,
             image_id,
-            color,
-            drawn: std::cell::Cell::new(false),
-            last_used: frame,
-            glyphs: Vec::new(),
+            drawn: false,
+            mask: (!color).then(|| MaskUsage {
+                last_used: frame,
+                glyphs: Vec::new(),
+            }),
             refused: None,
         });
         Ok((glyph_textures.len() - 1, image_id, loc))
@@ -1433,17 +1413,17 @@ impl GlyphAtlas {
         // Each texture's index after this call, if it stays.
         let new_indices: Vec<Option<usize>> = {
             let mut kept = 0;
-            let mut new_index = |texture: &FontTexture| {
+            let mut new_index = |texture: &mut FontTexture| {
                 let (width, height) = texture.atlas.size();
                 let bytes = width * height * 4;
-                if !texture.drawn.replace(false) || kept_bytes + bytes > max_bytes {
+                if !std::mem::take(&mut texture.drawn) || kept_bytes + bytes > max_bytes {
                     return None;
                 }
                 kept_bytes += bytes;
                 kept += 1;
                 Some(kept - 1)
             };
-            textures.iter().map(&mut new_index).collect()
+            textures.iter_mut().map(&mut new_index).collect()
         };
         if new_indices.iter().all(Option::is_some) {
             return !textures.is_empty();
@@ -1461,9 +1441,12 @@ impl GlyphAtlas {
         // A glyph the font lacks has an entry for each size it was asked at: those go as well.
         self.rendered_glyphs.borrow_mut().retain(|_, rendered| {
             let Some(rendered) = rendered else { return false };
-            let new_index = new_indices[rendered.texture_index];
-            rendered.texture_index = new_index.unwrap_or(0);
-            new_index.is_some()
+            let Some(index) = new_indices[rendered.texture_index as usize] else {
+                return false;
+            };
+            // Removing textures can only lower the index.
+            rendered.texture_index = index as u32;
+            true
         });
         !textures.is_empty()
     }

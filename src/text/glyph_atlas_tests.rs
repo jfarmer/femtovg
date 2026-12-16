@@ -136,10 +136,10 @@ fn queued_masks(canvas: &TestCanvas) -> Vec<QueuedMask> {
 /// A cached glyph's atlas cell with its margin, as a mask's rect: `[x, y, width, height]`.
 fn cell(glyph: &RenderedGlyph) -> [u16; 4] {
     [
-        glyph.atlas_x - GLYPH_MARGIN,
-        glyph.atlas_y - GLYPH_MARGIN,
-        glyph.width + 2 * GLYPH_MARGIN,
-        glyph.height + 2 * GLYPH_MARGIN,
+        u32::from(glyph.atlas_x) - GLYPH_MARGIN,
+        u32::from(glyph.atlas_y) - GLYPH_MARGIN,
+        u32::from(glyph.width) + 2 * GLYPH_MARGIN,
+        u32::from(glyph.height) + 2 * GLYPH_MARGIN,
     ]
     .map(|v| v as u16)
 }
@@ -152,7 +152,7 @@ fn assert_every_cached_glyph_has_its_mask_queued(canvas: &TestCanvas) {
     let textures = canvas.glyph_atlas.glyph_textures.borrow();
     for glyph in canvas.glyph_atlas.rendered_glyphs.borrow().values().flatten() {
         let rect = cell(glyph);
-        let image = textures[glyph.texture_index].image_id;
+        let image = textures[glyph.texture_index as usize].image_id;
         let mask = masks.iter().find(|mask| mask.image == image && mask.rect == rect);
         assert!(
             mask.is_some_and(|mask| !mask.edges.is_empty()),
@@ -189,7 +189,7 @@ fn no_queued_mask_covers_an_uploaded_glyph() {
     assert_eq!(masks.len(), 5, "the strokes are masks, the fills swash's uploads");
     for glyph in rendered.values().flatten() {
         let [left, top, width, height] = cell(glyph);
-        let image = textures[glyph.texture_index].image_id;
+        let image = textures[glyph.texture_index as usize].image_id;
         for mask in masks
             .iter()
             .filter(|mask| mask.image == image && mask.rect != cell(glyph))
@@ -373,7 +373,7 @@ fn fill_at(canvas: &mut TestCanvas, font: FontId, letter: char, size: f32) -> us
 }
 
 /// Sixty sizes of one letter near 85 px: more masks than one texture holds.
-#[cfg(not(feature = "swash"))]
+#[cfg(any(not(feature = "swash"), all(feature = "textlayout", feature = "image-loading")))]
 fn sizes() -> impl Iterator<Item = f32> {
     (0..60).map(|step| 82.0 + step as f32 * 0.1)
 }
@@ -484,6 +484,14 @@ fn a_failed_debug_fill_releases_the_new_atlas_texture() {
     );
 }
 
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+fn assert_color_draw(canvas: &TestCanvas) {
+    assert!(matches!(
+        canvas.commands.last().unwrap().glyph_texture,
+        crate::GlyphTexture::ColorTexture(_)
+    ));
+}
+
 /// If the upload of a PNG glyph fails, the draw returns the error and the
 /// caller's canvas is unchanged.
 #[cfg(all(feature = "textlayout", feature = "image-loading"))]
@@ -510,15 +518,7 @@ fn a_failed_png_glyph_upload_fails_the_draw_and_keeps_the_callers_state() {
 
     let (mut canvas, _, png_font) = canvas_with_png_font();
     canvas.stroke_glyph_run(png_font, &[], png_glyph(), &paint).unwrap();
-    let cached: Vec<bool> = canvas
-        .glyph_atlas
-        .rendered_glyphs
-        .borrow()
-        .values()
-        .flatten()
-        .map(|glyph| glyph.color_glyph)
-        .collect();
-    assert_eq!(cached, [true], "the PNG glyph is uploaded as an image");
+    assert_color_draw(&canvas);
 
     for target in TARGETS {
         let (mut canvas, font, png_font) = canvas_with_png_font();
@@ -572,7 +572,7 @@ fn png_glyphs_are_uploaded_inside_the_padding_of_their_cell() {
         .flatten()
         .next()
         .unwrap();
-    let image_id = canvas.glyph_atlas.glyph_textures.borrow()[rendered.texture_index].image_id;
+    let image_id = canvas.glyph_atlas.glyph_textures.borrow()[rendered.texture_index as usize].image_id;
     let padding = GLYPH_PADDING as usize;
     let inside_padding = (rendered.atlas_x as usize + padding, rendered.atlas_y as usize + padding);
     let uploads = &canvas.images.get(image_id).unwrap().updates;
@@ -581,7 +581,7 @@ fn png_glyphs_are_uploaded_inside_the_padding_of_their_cell() {
         .find(|(x, y, _)| (*x, *y) == inside_padding)
         .expect("the PNG should be uploaded inside the padding of its cell");
     assert_eq!(
-        (rendered.width, rendered.height),
+        (u32::from(rendered.width), u32::from(rendered.height)),
         (24 + 2 * GLYPH_PADDING, 24 + 2 * GLYPH_PADDING)
     );
     assert_eq!((upload.width(), upload.height()), (24, 24));
@@ -692,7 +692,7 @@ fn uploaded_center_pixel(canvas: &TestCanvas, foreground: Option<[u8; 3]>) -> rg
         .find(|(id, _)| id.foreground == foreground)
         .and_then(|(_, rendered)| *rendered)
         .expect("the glyph should be in the atlas with this color");
-    let image_id = canvas.glyph_atlas.glyph_textures.borrow()[rendered.texture_index].image_id;
+    let image_id = canvas.glyph_atlas.glyph_textures.borrow()[rendered.texture_index as usize].image_id;
     let cell = (rendered.atlas_x as usize, rendered.atlas_y as usize);
     let uploads = &canvas.images.get(image_id).unwrap().updates;
     let (_, _, upload) = uploads
@@ -756,21 +756,15 @@ fn a_color_layer_takes_the_paints_color() {
     // The paint's alpha is left to the shader, so the layer is uploaded opaque.
     let blue = Paint::color(Color::rgba(0, 0, 255, 128)).with_font_size(24.0);
     canvas.fill_glyph_run(font, &[], [glyph.clone()], &blue).unwrap();
+    assert_color_draw(&canvas);
     assert_layer_color(uploaded_center_pixel(&canvas, Some([0, 0, 255])), [0, 0, 1]);
 
     let green = Paint::color(Color::rgb(0, 255, 0)).with_font_size(24.0);
     canvas.fill_glyph_run(font, &[], [glyph], &green).unwrap();
     assert_layer_color(uploaded_center_pixel(&canvas, Some([0, 255, 0])), [0, 1, 0]);
 
-    let cached: Vec<bool> = canvas
-        .glyph_atlas
-        .rendered_glyphs
-        .borrow()
-        .values()
-        .flatten()
-        .map(|glyph| glyph.color_glyph)
-        .collect();
-    assert_eq!(cached, [true, true], "one color glyph for each text color");
+    assert_color_draw(&canvas);
+    assert_eq!(canvas.glyph_atlas.rendered_glyphs.borrow().len(), 2);
 }
 
 /// The atlas never evicts, so a text color animation must not add entries for glyphs that don't
@@ -818,18 +812,56 @@ fn a_skewed_color_layer_glyph_is_drawn_as_an_image() {
     };
     canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
 
-    let atlas = canvas
-        .ephemeral_glyph_atlas
-        .as_ref()
-        .expect("the glyph goes to the atlas for images");
-    let cached: Vec<bool> = atlas
-        .rendered_glyphs
-        .borrow()
-        .values()
-        .flatten()
-        .map(|glyph| glyph.color_glyph)
-        .collect();
-    assert_eq!(cached, [true]);
+    assert!(canvas.ephemeral_glyph_atlas.is_some());
+    assert_color_draw(&canvas);
+}
+
+#[cfg(all(feature = "textlayout", feature = "image-loading"))]
+#[test]
+fn recycling_mask_textures_keeps_cached_color_glyphs() {
+    let (mut canvas, font) = canvas();
+    canvas.renderer.retain_image_updates = true;
+    let png = canvas
+        .text_context
+        .borrow_mut()
+        .add_font_mem(&test_fonts::png_glyph_font())
+        .unwrap();
+    let draw_png = |canvas: &mut TestCanvas| {
+        let glyph = PositionedGlyph {
+            x: 40.0,
+            y: 70.0,
+            glyph_id: 0,
+        };
+        canvas
+            .fill_glyph_run(png, &[], [glyph], &Paint::color(Color::black()).with_font_size(24.0))
+            .unwrap();
+    };
+    let cell = |canvas: &TestCanvas| {
+        let entries = canvas.glyph_atlas.rendered_glyphs.borrow();
+        let glyph = entries.iter().find(|(id, _)| id.font_id == png).unwrap().1.unwrap();
+        let image = canvas.glyph_atlas.glyph_textures.borrow()[glyph.texture_index as usize].image_id;
+        (
+            image,
+            glyph.atlas_x,
+            glyph.atlas_y,
+            canvas.images.get(image).unwrap().updates.len(),
+        )
+    };
+    draw_png(&mut canvas);
+    canvas.flush_to_output(());
+    let original = cell(&canvas);
+    for ch in ('a'..='z').chain('A'..='Z').take(2 * MASK_TEXTURES_KEPT) {
+        let run = glyphs(&ch.to_string());
+        for size in sizes() {
+            let paint = Paint::color(Color::black()).with_font_size(size);
+            canvas.fill_glyph_run(font, &[], run.iter().cloned(), &paint).unwrap();
+        }
+        canvas.flush_to_output(());
+    }
+    assert_eq!(canvas.glyph_atlas.glyph_textures.borrow().len(), MASK_TEXTURES_KEPT + 1);
+    assert_eq!(cell(&canvas), original);
+    draw_png(&mut canvas);
+    assert_eq!(cell(&canvas), original);
 }
 
 /// Draws glyph 0 of `font_data` at (`x`, `y`) under `transform` and returns the canvas before
@@ -880,7 +912,7 @@ fn only_rendered_glyph(canvas: &TestCanvas) -> (RenderedGlyph, ImageId) {
     let atlas = canvas.ephemeral_glyph_atlas.as_ref().unwrap_or(&canvas.glyph_atlas);
     let glyphs: Vec<_> = atlas.rendered_glyphs.borrow().values().flatten().copied().collect();
     assert_eq!(glyphs.len(), 1);
-    let image_id = atlas.glyph_textures.borrow()[glyphs[0].texture_index].image_id;
+    let image_id = atlas.glyph_textures.borrow()[glyphs[0].texture_index as usize].image_id;
     (glyphs[0], image_id)
 }
 
