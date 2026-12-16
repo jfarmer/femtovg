@@ -668,6 +668,51 @@ pub struct GlyphDrawCommands {
     pub color_glyphs: Vec<DrawCommand>,
 }
 
+#[derive(Default)]
+enum Commands {
+    #[default]
+    Empty,
+    One(usize, DrawCommand),
+    Many(FnvHashMap<usize, DrawCommand>),
+}
+
+impl Commands {
+    fn push(&mut self, page: usize, image_id: ImageId, quad: Quad) {
+        let make = || DrawCommand {
+            image_id,
+            quads: Vec::new(),
+        };
+        if matches!(self, Self::Empty) {
+            *self = Self::One(page, make());
+        }
+        if let Self::One(index, cmd) = self {
+            if *index == page {
+                cmd.quads.push(quad);
+                return;
+            }
+        }
+        if let Self::One(index, _) = self {
+            let index = *index;
+            if let Self::One(_, cmd) = std::mem::take(self) {
+                let mut map = FnvHashMap::default();
+                map.insert(index, cmd);
+                *self = Self::Many(map);
+            }
+        }
+        if let Self::Many(map) = self {
+            map.entry(page).or_insert_with(make).quads.push(quad);
+        }
+    }
+
+    fn finish(self) -> Vec<DrawCommand> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(_, cmd) => vec![cmd],
+            Self::Many(mut map) => map.drain().map(|(_, cmd)| cmd).collect(),
+        }
+    }
+}
+
 pub struct GlyphAtlas {
     pub rendered_glyphs: RefCell<FnvHashMap<RenderedGlyphId, Option<RenderedGlyph>>>,
     pub glyph_textures: RefCell<Vec<FontTexture>>,
@@ -737,8 +782,8 @@ impl GlyphAtlas {
         let line_width_offset = (width.pixels() / 2.0).ceil();
         let run_hash = run_hash(normalized_coords, canvas.device_px_ratio);
 
-        let mut alpha_cmd_map = FnvHashMap::default();
-        let mut color_cmd_map = FnvHashMap::default();
+        let mut alpha_cmd_map = Commands::default();
+        let mut color_cmd_map = Commands::default();
         // The masks of the run's new glyphs, by the texture they are written to.
         let mut masks = FnvHashMap::default();
 
@@ -842,13 +887,7 @@ impl GlyphAtlas {
                 q.s1 = (rendered.atlas_x + rendered.width) as f32 * itw;
                 q.t1 = (rendered.atlas_y + rendered.height) as f32 * ith;
 
-                let cmd = cmd_map
-                    .entry(rendered.texture_index as usize)
-                    .or_insert_with(|| DrawCommand {
-                        image_id,
-                        quads: Vec::new(),
-                    });
-                cmd.quads.push(q);
+                cmd_map.push(rendered.texture_index as usize, image_id, q);
             }
 
             Ok(())
@@ -863,8 +902,8 @@ impl GlyphAtlas {
         result?;
 
         Ok(GlyphDrawCommands {
-            alpha_glyphs: alpha_cmd_map.drain().map(|(_, cmd)| cmd).collect(),
-            color_glyphs: color_cmd_map.drain().map(|(_, cmd)| cmd).collect(),
+            alpha_glyphs: alpha_cmd_map.finish(),
+            color_glyphs: color_cmd_map.finish(),
         })
     }
 
