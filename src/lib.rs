@@ -2799,8 +2799,6 @@ pub struct RecordingRenderer {
     pub retain_image_updates: bool,
     /// What [`Renderer::draws_fill_masks`] answers.
     pub draws_fill_masks: bool,
-    /// Number of image updates that succeeded.
-    pub image_update_count: usize,
 }
 
 #[cfg(test)]
