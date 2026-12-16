@@ -2110,18 +2110,14 @@ where
                 let (p4, p5) = transform.transform_point(right, bottom);
                 let (p6, p7) = transform.transform_point(left, bottom);
 
-                verts.push(Vertex::new(p0, p1, quad.s0, quad.t0));
-                verts.push(Vertex::new(p4, p5, quad.s1, quad.t1));
-                verts.push(Vertex::new(p2, p3, quad.s1, quad.t0));
-                verts.push(Vertex::new(p0, p1, quad.s0, quad.t0));
-                verts.push(Vertex::new(p6, p7, quad.s0, quad.t1));
-                verts.push(Vertex::new(p4, p5, quad.s1, quad.t1));
+                let a = Vertex::new(p0, p1, quad.s0, quad.t0);
+                let b = Vertex::new(p2, p3, quad.s1, quad.t0);
+                let c = Vertex::new(p4, p5, quad.s1, quad.t1);
+                let d = Vertex::new(p6, p7, quad.s0, quad.t1);
                 if mirrored {
-                    // A mirroring transform turns the triangles to face away, and the
-                    // renderers cull those: wind them the other way.
-                    let count = verts.len();
-                    verts.swap(count - 5, count - 4);
-                    verts.swap(count - 2, count - 1);
+                    verts.extend_from_slice(&[a, b, c, a, c, d]);
+                } else {
+                    verts.extend_from_slice(&[a, c, b, a, d, c]);
                 }
             }
             verts
