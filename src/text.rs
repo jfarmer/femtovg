@@ -713,6 +713,18 @@ impl Commands {
     }
 }
 
+/// The texture that the previous glyph of a run was drawn from. Placing a glyph does not start
+/// this texture over, because its `last_used` is the current frame and `eviction_candidate`
+/// only picks textures last used in an earlier frame.
+#[derive(Clone, Copy)]
+struct RunTexture {
+    index: u32,
+    image_id: ImageId,
+    mask: bool,
+    itw: f32,
+    ith: f32,
+}
+
 pub struct GlyphAtlas {
     pub rendered_glyphs:
         RefCell<std::collections::HashMap<RenderedGlyphId, Option<RenderedGlyph>, foldhash::fast::FixedState>>,
@@ -787,6 +799,8 @@ impl GlyphAtlas {
         let mut color_cmd_map = Commands::default();
         // The masks of the run's new glyphs, by the texture they are written to.
         let mut masks = FnvHashMap::default();
+        let mut run_texture: Option<RunTexture> = None;
+        let run_texture = &mut run_texture;
 
         let mut add_glyph = |canvas: &mut Canvas<T>,
                              masks: &mut FnvHashMap<ImageId, CoverageMasks>,
@@ -838,23 +852,34 @@ impl GlyphAtlas {
                 return Ok(());
             };
 
-            if let Some(texture) = self
-                .glyph_textures
-                .borrow_mut()
-                .get_mut(rendered.texture_index as usize)
-            {
-                debug_assert_eq!(
-                    texture.mask.is_some(),
-                    matches!(rendered.draw_mode, GlyphDrawMode::Mask { .. })
-                );
-                texture.drawn = true;
-                if let Some(mask) = &mut texture.mask {
-                    mask.last_used = self.frame.get();
-                }
-                let image_id = texture.image_id;
-                let size = texture.atlas.size();
-                let itw = 1.0 / size.0 as f32;
-                let ith = 1.0 / size.1 as f32;
+            // Consecutive glyphs of a run usually come from one texture, so the texture is
+            // borrowed and marked as used only when the run moves to another one.
+            let texture = match *run_texture {
+                Some(texture) if texture.index == rendered.texture_index => Some(texture),
+                _ => self
+                    .glyph_textures
+                    .borrow_mut()
+                    .get_mut(rendered.texture_index as usize)
+                    .map(|texture| {
+                        texture.drawn = true;
+                        if let Some(mask) = &mut texture.mask {
+                            mask.last_used = self.frame.get();
+                        }
+                        let size = texture.atlas.size();
+                        let used = RunTexture {
+                            index: rendered.texture_index,
+                            image_id: texture.image_id,
+                            mask: texture.mask.is_some(),
+                            itw: 1.0 / size.0 as f32,
+                            ith: 1.0 / size.1 as f32,
+                        };
+                        *run_texture = Some(used);
+                        used
+                    }),
+            };
+            if let Some(texture) = texture {
+                debug_assert_eq!(texture.mask, matches!(rendered.draw_mode, GlyphDrawMode::Mask { .. }));
+                let RunTexture { image_id, itw, ith, .. } = texture;
 
                 let mut q = Quad::default();
 
