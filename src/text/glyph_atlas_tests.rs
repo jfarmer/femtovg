@@ -407,6 +407,27 @@ fn the_mask_texture_drawn_from_longest_ago_starts_over() {
     assert_eq!(fill_at(&mut canvas, font, 'a', 82.0), 0, "and then known");
 }
 
+/// When a mask texture starts over and a run's table is left empty, the table is freed at the
+/// end of the frame: each frame here draws a word at sizes no other frame uses.
+#[cfg(not(feature = "swash"))]
+#[test]
+fn a_run_table_emptied_by_a_texture_starting_over_is_freed() {
+    let (mut canvas, font) = canvas();
+    let word = glyphs("WMQB");
+    for frame in 0..2 * MASK_TEXTURES_KEPT {
+        // Twenty sizes from 82 px up to the atlas's 92 px, in 64ths of a pixel: half a pixel
+        // apart, and frame/64 px from the sizes of other frames.
+        for step in 0..20 {
+            let size = (82 * 64 + step * 32 + frame) as f32 / 64.0;
+            let paint = Paint::color(Color::black()).with_font_size(size);
+            canvas.fill_glyph_run(font, &[], word.iter().cloned(), &paint).unwrap();
+        }
+        canvas.flush_to_output(());
+    }
+    assert_eq!(canvas.glyph_atlas.glyph_textures.borrow().len(), MASK_TEXTURES_KEPT);
+    assert_eq!(canvas.glyph_atlas.rendered_glyphs.borrow().empty_runs(), 0);
+}
+
 /// A frame that draws from more textures than the atlas keeps has them all: none of them
 /// starts over under the frame's own draws.
 #[cfg(not(feature = "swash"))]

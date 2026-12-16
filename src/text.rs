@@ -184,6 +184,9 @@ pub struct GlyphCache {
     // slot stays valid while its glyphs are placed, even if placing one starts a texture over.
     tables: Vec<(RunKey, FnvHashMap<GlyphKey, Option<RenderedGlyph>>)>,
     free: Vec<u32>,
+    // Slots whose table may be empty: new ones, and ones a mask texture starting over emptied.
+    // `free_empty` frees those still empty at the end of the frame.
+    maybe_empty: Vec<u32>,
 }
 
 impl GlyphCache {
@@ -200,6 +203,7 @@ impl GlyphCache {
             u32::try_from(self.tables.len() - 1).expect("fewer than 2^32 runs")
         };
         self.runs.insert(key, slot);
+        self.maybe_empty.push(slot);
         slot
     }
 
@@ -212,7 +216,23 @@ impl GlyphCache {
     }
 
     fn remove_in(&mut self, slot: u32, key: &GlyphKey) {
-        self.tables[slot as usize].1.remove(key);
+        let table = &mut self.tables[slot as usize].1;
+        table.remove(key);
+        if table.is_empty() {
+            self.maybe_empty.push(slot);
+        }
+    }
+
+    /// Frees the tables that are empty at the end of a frame, so that runs drawn once (as at
+    /// each size of zooming text) do not keep a table after their glyphs are gone.
+    fn free_empty(&mut self) {
+        for slot in self.maybe_empty.drain(..) {
+            let (key, table) = &self.tables[slot as usize];
+            if table.is_empty() && self.runs.get(key) == Some(&slot) {
+                self.runs.remove(key);
+                self.free.push(slot);
+            }
+        }
     }
 
     /// Keeps the glyphs for which `keep` returns true, and frees the tables left empty.
@@ -270,6 +290,16 @@ impl GlyphCache {
         self.runs.clear();
         self.tables.clear();
         self.free.clear();
+        self.maybe_empty.clear();
+    }
+
+    /// The runs with a table and no glyphs in it.
+    #[allow(dead_code, reason = "only feature-gated tests count them")]
+    pub fn empty_runs(&self) -> usize {
+        self.runs
+            .values()
+            .filter(|&&slot| self.tables[slot as usize].1.is_empty())
+            .count()
     }
 }
 
@@ -1557,6 +1587,7 @@ impl GlyphAtlas {
     /// Ends the frame: what the next one draws tells which textures it needs.
     pub(crate) fn end_frame(&self) {
         self.frame.set(self.frame.get() + 1);
+        self.rendered_glyphs.borrow_mut().free_empty();
     }
 
     /// Ends a frame, after its commands are rendered: keeps the textures a glyph was drawn from
