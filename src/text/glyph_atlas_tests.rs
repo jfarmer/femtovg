@@ -862,7 +862,8 @@ fn recycling_mask_textures_keeps_cached_color_glyphs() {
     draw_masks(&mut canvas, letters.next().unwrap());
     let first_mask = {
         let entries = canvas.glyph_atlas.rendered_glyphs.borrow();
-        *entries.keys().find(|id| id.font_id == font).unwrap()
+        let first = entries.keys().find(|id| id.font_id == font).unwrap();
+        first
     };
     for ch in letters {
         draw_masks(&mut canvas, ch);

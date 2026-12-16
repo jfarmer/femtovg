@@ -125,6 +125,154 @@ impl RenderedGlyphId {
     }
 }
 
+/// The part of a glyph's key that is the same for every glyph of a run.
+#[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
+struct RunKey {
+    font_id: FontId,
+    size: AtlasSize,
+    line_width: AtlasSize,
+    render_mode: RenderMode,
+    run_hash: u64,
+}
+
+/// The part of a glyph's key that can change from one glyph of a run to the next.
+#[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
+struct GlyphKey {
+    glyph_index: u16,
+    subpixel_location: i8,
+    foreground: Option<[u8; 3]>,
+}
+
+impl RenderedGlyphId {
+    #[cfg(test)]
+    fn split(&self) -> (RunKey, GlyphKey) {
+        let run = RunKey {
+            font_id: self.font_id,
+            size: self.size,
+            line_width: self.line_width,
+            render_mode: self.render_mode,
+            run_hash: self.run_hash,
+        };
+        let glyph = GlyphKey {
+            glyph_index: self.glyph_index,
+            subpixel_location: self.subpixel_location,
+            foreground: self.foreground,
+        };
+        (run, glyph)
+    }
+
+    fn join(run: &RunKey, glyph: &GlyphKey) -> Self {
+        Self {
+            glyph_index: glyph.glyph_index,
+            font_id: run.font_id,
+            size: run.size,
+            line_width: run.line_width,
+            render_mode: run.render_mode,
+            subpixel_location: glyph.subpixel_location,
+            run_hash: run.run_hash,
+            foreground: glyph.foreground,
+        }
+    }
+}
+
+/// The rendered glyphs, in one table for each `RunKey`. A run looks up its table once, and then
+/// each glyph hashes only its `GlyphKey`.
+#[derive(Debug, Default)]
+pub struct GlyphCache {
+    runs: FnvHashMap<RunKey, u32>,
+    // Indexed by the values in `runs`. A slot is freed only by `retain` and `clear`, so a run's
+    // slot stays valid while its glyphs are placed, even if placing one starts a texture over.
+    tables: Vec<(RunKey, FnvHashMap<GlyphKey, Option<RenderedGlyph>>)>,
+    free: Vec<u32>,
+}
+
+impl GlyphCache {
+    /// The slot of the run's table, added if the run has none.
+    fn run(&mut self, key: RunKey) -> u32 {
+        if let Some(&slot) = self.runs.get(&key) {
+            return slot;
+        }
+        let slot = if let Some(slot) = self.free.pop() {
+            self.tables[slot as usize].0 = key;
+            slot
+        } else {
+            self.tables.push((key, FnvHashMap::default()));
+            u32::try_from(self.tables.len() - 1).expect("fewer than 2^32 runs")
+        };
+        self.runs.insert(key, slot);
+        slot
+    }
+
+    fn get_in(&self, slot: u32, key: &GlyphKey) -> Option<Option<RenderedGlyph>> {
+        self.tables[slot as usize].1.get(key).copied()
+    }
+
+    fn insert_in(&mut self, slot: u32, key: GlyphKey, rendered: Option<RenderedGlyph>) {
+        self.tables[slot as usize].1.insert(key, rendered);
+    }
+
+    fn remove_in(&mut self, slot: u32, key: &GlyphKey) {
+        self.tables[slot as usize].1.remove(key);
+    }
+
+    /// Keeps the glyphs for which `keep` returns true, and frees the tables left empty.
+    fn retain(&mut self, mut keep: impl FnMut(&mut Option<RenderedGlyph>) -> bool) {
+        let (tables, free) = (&mut self.tables, &mut self.free);
+        self.runs.retain(|_, &mut slot| {
+            let table = &mut tables[slot as usize].1;
+            table.retain(|_, rendered| keep(rendered));
+            if table.is_empty() {
+                free.push(slot);
+            }
+            !table.is_empty()
+        });
+    }
+}
+
+#[cfg(test)]
+impl GlyphCache {
+    pub fn get(&self, id: &RenderedGlyphId) -> Option<&Option<RenderedGlyph>> {
+        let (run, glyph) = id.split();
+        self.tables[*self.runs.get(&run)? as usize].1.get(&glyph)
+    }
+
+    pub fn contains_key(&self, id: &RenderedGlyphId) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (RenderedGlyphId, &Option<RenderedGlyph>)> {
+        self.runs.values().flat_map(|&slot| {
+            let (run, table) = &self.tables[slot as usize];
+            table
+                .iter()
+                .map(move |(glyph, rendered)| (RenderedGlyphId::join(run, glyph), rendered))
+        })
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = RenderedGlyphId> + '_ {
+        self.iter().map(|(id, _)| id)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Option<RenderedGlyph>> {
+        self.iter().map(|(_, rendered)| rendered)
+    }
+
+    pub fn len(&self) -> usize {
+        self.runs.values().map(|&slot| self.tables[slot as usize].1.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[allow(dead_code, reason = "only feature-gated tests clear the cache")]
+    pub fn clear(&mut self) {
+        self.runs.clear();
+        self.tables.clear();
+        self.free.clear();
+    }
+}
+
 /// The part of a glyph's key that is the same for the whole run, hashed once for the run.
 fn run_hash(normalized_coords: &[i16], device_px_ratio: f32) -> u64 {
     use std::hash::Hasher;
@@ -345,7 +493,8 @@ pub struct FontTexture {
 #[derive(Debug)]
 struct MaskUsage {
     last_used: u64,
-    glyphs: Vec<RenderedGlyphId>,
+    // The glyphs in the texture: the slot of each one's run table, and its key there.
+    glyphs: Vec<(u32, GlyphKey)>,
 }
 
 impl FontTexture {
@@ -669,7 +818,7 @@ pub struct GlyphDrawCommands {
 }
 
 pub struct GlyphAtlas {
-    pub rendered_glyphs: RefCell<FnvHashMap<RenderedGlyphId, Option<RenderedGlyph>>>,
+    pub rendered_glyphs: RefCell<GlyphCache>,
     pub glyph_textures: RefCell<Vec<FontTexture>>,
     // Counts the frames drawn, for telling which textures the current one draws from.
     frame: std::cell::Cell<u64>,
@@ -736,6 +885,14 @@ impl GlyphAtlas {
         let width = AtlasSize::new(if mode == RenderMode::Stroke { line_width } else { 0.0 });
         let line_width_offset = (width.pixels() / 2.0).ceil();
         let run_hash = run_hash(normalized_coords, canvas.device_px_ratio);
+        let run_key = RunKey {
+            font_id,
+            size,
+            line_width: width,
+            render_mode: mode,
+            run_hash,
+        };
+        let run = self.rendered_glyphs.borrow_mut().run(run_key);
 
         let mut alpha_cmd_map = FnvHashMap::default();
         let mut color_cmd_map = FnvHashMap::default();
@@ -759,31 +916,27 @@ impl GlyphAtlas {
             // Only a glyph drawn in the text's color gets one entry for each color.
             let foreground = foreground.filter(|_| font.uses_text_color(glyph.glyph_id));
 
-            let id = RenderedGlyphId {
+            let key = GlyphKey {
                 glyph_index: glyph.glyph_id,
-                font_id,
-                size,
-                line_width: width,
-                render_mode: mode,
                 subpixel_location,
-                run_hash,
                 foreground,
             };
 
             // Placing a glyph can start a texture over and forget the glyphs in it, so the
             // glyphs are not borrowed across it.
-            let known = self.rendered_glyphs.borrow().get(&id).copied();
+            let known = self.rendered_glyphs.borrow().get_in(run, &key);
             let rendered = match known {
                 Some(rendered) => rendered,
                 None => {
+                    let id = RenderedGlyphId::join(&run_key, &key);
                     let placed = self.place_glyph(canvas, font, font_face, &id, normalized_coords, masks)?;
                     if let Some(rendered) = &placed {
                         let mut textures = self.glyph_textures.borrow_mut();
                         if let Some(mask) = &mut textures[rendered.texture_index as usize].mask {
-                            mask.glyphs.push(id);
+                            mask.glyphs.push((run, key));
                         }
                     }
-                    self.rendered_glyphs.borrow_mut().insert(id, placed);
+                    self.rendered_glyphs.borrow_mut().insert_in(run, key, placed);
                     placed
                 }
             };
@@ -1349,8 +1502,8 @@ impl GlyphAtlas {
             let texture = &mut glyph_textures[index];
             let mask = texture.mask.as_mut().expect("only mask textures are recycled");
             let mut rendered_glyphs = self.rendered_glyphs.borrow_mut();
-            for glyph in mask.glyphs.drain(..) {
-                rendered_glyphs.remove(&glyph);
+            for (run, glyph) in mask.glyphs.drain(..) {
+                rendered_glyphs.remove_in(run, &glyph);
             }
             texture.atlas.reset(TEXTURE_SIZE, TEXTURE_SIZE);
             texture.refused = None;
@@ -1443,7 +1596,7 @@ impl GlyphAtlas {
             stays
         });
         // A glyph the font lacks has an entry for each size it was asked at: those go as well.
-        self.rendered_glyphs.borrow_mut().retain(|_, rendered| {
+        self.rendered_glyphs.borrow_mut().retain(|rendered| {
             let Some(rendered) = rendered else { return false };
             let Some(index) = new_indices[rendered.texture_index as usize] else {
                 return false;
