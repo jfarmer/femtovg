@@ -434,6 +434,8 @@ pub struct Canvas<T: Renderer> {
     overflow_state: State,
     warned_overflow: bool,
     commands: Vec<Command>,
+    /// Where in `commands` the frame's `CoverageMasks` of an image is.
+    mask_commands: fnv::FnvHashMap<ImageId, usize>,
     verts: Vec<Vertex>,
     images: ImageStore<T::Image>,
     pending_image_deletions: HashSet<ImageId>,
@@ -538,6 +540,7 @@ where
             overflow_state: State::default(),
             warned_overflow: false,
             commands: Vec::new(),
+            mask_commands: fnv::FnvHashMap::default(),
             verts: Vec::new(),
             images: ImageStore::new(),
             pending_image_deletions: HashSet::new(),
@@ -584,6 +587,7 @@ where
             overflow_state: State::default(),
             warned_overflow: false,
             commands: Vec::new(),
+            mask_commands: fnv::FnvHashMap::default(),
             verts: Vec::new(),
             images: ImageStore::new(),
             pending_image_deletions: HashSet::new(),
@@ -725,12 +729,8 @@ where
     /// Call this at the end of each frame.
     pub fn flush_to_output(&mut self, output: impl Into<T::RenderOutput>) -> T::CommandBuffer {
         self.upload_fill_masks();
-        let command_buffer = self.renderer.render(
-            output,
-            &mut self.images,
-            &self.verts,
-            std::mem::take(&mut self.commands),
-        );
+        let commands = self.take_commands();
+        let command_buffer = self.renderer.render(output, &mut self.images, &self.verts, commands);
         self.verts.clear();
         for image in self.clip_masks.end_frame() {
             self.images.remove(&mut self.renderer, image);
@@ -744,6 +744,7 @@ where
         self.release_transient_images();
         self.filter_work = self.layers.iter().map(|layer| layer.reserved_filter_work).sum();
         self.release_ephemeral_glyph_atlas();
+        self.glyph_atlas.end_frame();
         self.reissue_render_target_after_flush();
         command_buffer
     }
@@ -756,7 +757,7 @@ where
     /// and the next frame bakes their glyphs again.
     fn release_ephemeral_glyph_atlas(&mut self) {
         if let Some(atlas) = self.ephemeral_glyph_atlas.clone() {
-            if !atlas.end_frame(self, EPHEMERAL_ATLAS_BYTES) {
+            if !atlas.retain_drawn(self, EPHEMERAL_ATLAS_BYTES) {
                 self.ephemeral_glyph_atlas = None;
             }
         }
@@ -906,23 +907,55 @@ where
         }
     }
 
+    /// The frame's commands, for the renderer.
+    fn take_commands(&mut self) -> Vec<Command> {
+        self.mask_commands.clear();
+        std::mem::take(&mut self.commands)
+    }
+
     fn append_cmd(&mut self, cmd: Command) {
         if self.commands_suppressed()
             && !matches!(
                 &cmd.cmd_type,
-                CommandType::SetRenderTarget(_) | CommandType::RenderFilteredImage { .. }
+                // A glyph is known once it is placed, so its mask is written even when the
+                // draw that placed it is dropped.
+                CommandType::SetRenderTarget(_)
+                    | CommandType::RenderFilteredImage { .. }
+                    | CommandType::CoverageMasks { .. }
             )
         {
             return;
         }
         let mut cmd = cmd;
+        // One command an image and frame: each costs the renderer passes, and a frame of text has one
+        // for every run that brought a new glyph.
+        if let CommandType::CoverageMasks { image, .. } = &cmd.cmd_type {
+            let earlier = self
+                .mask_commands
+                .get(image)
+                .and_then(|&index| self.commands.get_mut(index));
+            if let Some(Command {
+                cmd_type: CommandType::CoverageMasks { masks: earlier, .. },
+                ..
+            }) = earlier
+            {
+                if let CommandType::CoverageMasks { masks, .. } = cmd.cmd_type {
+                    earlier.append(masks);
+                }
+                return;
+            }
+            self.mask_commands.insert(*image, self.commands.len());
+        }
         match cmd.cmd_type {
             CommandType::SetRenderTarget(_)
             | CommandType::RenderFilteredImage { .. }
             | CommandType::StartBlur { .. } => {
                 self.end_clip_pass();
             }
-            CommandType::ClipFill | CommandType::ClipReset { .. } | CommandType::ClearRect { .. } => {}
+            CommandType::ClipFill
+            | CommandType::ClipReset { .. }
+            | CommandType::ClearRect { .. }
+            | CommandType::CoverageMasks { .. } => {}
             _ => {
                 if let Some(&plane) = self.clip_planes.get(&self.current_render_target) {
                     cmd.clip_active = plane.count != 0;
@@ -2361,11 +2394,7 @@ where
         let atlas_scale = match uniform_scale {
             // Rotation / skew / non-uniform / negative scale: outline rendering.
             None => None,
-            Some(true_scale) => {
-                // Quantize the baked scale so small animation steps don't churn the
-                // atlas. Glyphs are drawn at the quantized size, so the step is 1/32:
-                // 1/16 drew a scale of 15/32 6.7 % too large.
-                let scale = geometry::quantize(true_scale, 1.0 / 32.0).max(1.0 / 32.0);
+            Some(scale) => {
                 // Past 92 px the cached bitmap would be too large. Gradient and image paints
                 // keep drawing outlines away from scale 1, as they did when the atlas swapped
                 // the paint's transform; the atlas maps them now, but that is a change of its own.
@@ -2518,15 +2547,13 @@ where
         // they are placed in device space like the atlas glyphs above. Under any other transform
         // they are baked at the smaller of its two axis scales and drawn through what is left of
         // it, which then only magnifies: a linear tap has no way to minify.
-        let color_scale = atlas_scale.or(uniform_scale).unwrap_or_else(|| {
+        let color_scale = uniform_scale.unwrap_or_else(|| {
             let [a, b, c, d, ..] = transform.0;
             a.hypot(b).min(c.hypot(d))
         });
-        let color_font_size = match (atlas_scale, uniform_scale) {
-            // The scale the atlas bakes is quantized, which can take a bitmap's size to the
-            // next whole pixel. So a scaled bitmap is sized from the scale itself, at a whole
-            // pixel: a changing scale then leaves one atlas entry for each pixel of size.
-            (Some(atlas_scale), Some(scale)) if atlas_scale != 1.0 => (paint.text.font_size * scale).round().max(1.0),
+        // Keep one color bitmap per whole pixel of size during a uniform zoom.
+        let color_font_size = match atlas_scale {
+            Some(scale) if scale != 1.0 => (paint.text.font_size * scale).round().max(1.0),
             _ => paint.text.font_size * color_scale,
         };
         let quad_transform = if uniform_scale.is_some() {
@@ -2698,8 +2725,9 @@ where
     /// Call this at the end of each frame.
     pub fn flush(&mut self) {
         self.upload_fill_masks();
+        let commands = self.take_commands();
         self.renderer
-            .render_surfaceless(&mut self.images, &self.verts, std::mem::take(&mut self.commands));
+            .render_surfaceless(&mut self.images, &self.verts, commands);
         self.verts.clear();
         for image in self.clip_masks.end_frame() {
             self.images.remove(&mut self.renderer, image);
@@ -2713,6 +2741,7 @@ where
         self.release_transient_images();
         self.filter_work = self.layers.iter().map(|layer| layer.reserved_filter_work).sum();
         self.release_ephemeral_glyph_atlas();
+        self.glyph_atlas.end_frame();
         self.reissue_render_target_after_flush();
     }
 }
@@ -2763,7 +2792,7 @@ pub struct RecordingRenderer {
     pub image_deletion_count: usize,
     /// Number of image updates that succeeded.
     pub image_update_count: usize,
-    /// When true, each image stores the pixels of every RGBA `update_image` call it
+    /// When true, each image stores the pixels of every RGBA or gray `update_image` call it
     /// receives.
     pub retain_image_updates: bool,
 }
@@ -2828,10 +2857,19 @@ impl Renderer for RecordingRenderer {
             return Err(ErrorKind::UnknownError);
         }
         self.image_update_count += 1;
-        if let (true, crate::ImageSource::Rgba(pixels)) = (self.retain_image_updates, data) {
-            let (pixels, width, height) = pixels.to_contiguous_buf();
-            let pixels = imgref::ImgVec::new(pixels.into_owned(), width, height);
-            image.updates.push((x, y, pixels));
+        match (self.retain_image_updates, data) {
+            (true, crate::ImageSource::Rgba(pixels)) => {
+                let (pixels, width, height) = pixels.to_contiguous_buf();
+                let pixels = imgref::ImgVec::new(pixels.into_owned(), width, height);
+                image.updates.push((x, y, pixels));
+            }
+            // A mask's coverage is kept in the red channel.
+            (true, crate::ImageSource::Gray(pixels)) => {
+                let (pixels, width, height) = pixels.to_contiguous_buf();
+                let pixels = pixels.iter().map(|gray| rgb::RGBA8::new(gray.0, 0, 0, 0)).collect();
+                image.updates.push((x, y, imgref::ImgVec::new(pixels, width, height)));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -2858,8 +2896,8 @@ impl Renderer for RecordingRenderer {
 #[derive(Debug)]
 pub struct DummyImage {
     info: ImageInfo,
-    /// The destination `(x, y)` and the pixels of each RGBA `update_image` call on this image,
-    /// in call order. Empty unless `RecordingRenderer::retain_image_updates` is set.
+    /// The destination `(x, y)` and the pixels of each RGBA or gray `update_image` call on this
+    /// image, a gray one's values in the red channel, in call order. Empty unless `RecordingRenderer::retain_image_updates` is set.
     updates: Vec<(usize, usize, imgref::ImgVec<rgb::RGBA8>)>,
 }
 
