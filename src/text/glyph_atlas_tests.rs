@@ -850,15 +850,25 @@ fn recycling_mask_textures_keeps_cached_color_glyphs() {
     draw_png(&mut canvas);
     canvas.flush_to_output(());
     let original = cell(&canvas);
-    for ch in ('a'..='z').chain('A'..='Z').take(2 * MASK_TEXTURES_KEPT) {
+    let draw_masks = |canvas: &mut TestCanvas, ch: char| {
         let run = glyphs(&ch.to_string());
         for size in sizes() {
             let paint = Paint::color(Color::black()).with_font_size(size);
             canvas.fill_glyph_run(font, &[], run.iter().cloned(), &paint).unwrap();
         }
         canvas.flush_to_output(());
+    };
+    let mut letters = ('a'..='z').chain('A'..='Z').take(2 * MASK_TEXTURES_KEPT);
+    draw_masks(&mut canvas, letters.next().unwrap());
+    let first_mask = {
+        let entries = canvas.glyph_atlas.rendered_glyphs.borrow();
+        *entries.keys().find(|id| id.font_id == font).unwrap()
+    };
+    for ch in letters {
+        draw_masks(&mut canvas, ch);
     }
     assert_eq!(canvas.glyph_atlas.glyph_textures.borrow().len(), MASK_TEXTURES_KEPT + 1);
+    assert!(!canvas.glyph_atlas.rendered_glyphs.borrow().contains_key(&first_mask));
     assert_eq!(cell(&canvas), original);
     draw_png(&mut canvas);
     assert_eq!(cell(&canvas), original);

@@ -797,6 +797,10 @@ impl GlyphAtlas {
                 .borrow_mut()
                 .get_mut(rendered.texture_index as usize)
             {
+                debug_assert_eq!(
+                    texture.mask.is_some(),
+                    matches!(rendered.draw_mode, GlyphDrawMode::Mask { .. })
+                );
                 texture.drawn = true;
                 if let Some(mask) = &mut texture.mask {
                     mask.last_used = self.frame.get();
