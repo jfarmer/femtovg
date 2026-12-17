@@ -2536,6 +2536,7 @@ where
                 render_mode,
                 normalized_coords,
                 foreground,
+                true,
             )?
         };
 
@@ -2606,6 +2607,7 @@ where
                     render_mode,
                     normalized_coords,
                     foreground,
+                    false,
                 )?
             };
 

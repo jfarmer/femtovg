@@ -349,6 +349,14 @@ struct MaskUsage {
 }
 
 impl FontTexture {
+    /// Records that a glyph is drawn from the texture in `frame`.
+    fn mark_drawn(&mut self, frame: u64) {
+        self.drawn = true;
+        if let Some(mask) = &mut self.mask {
+            mask.last_used = frame;
+        }
+    }
+
     fn eviction_candidate(textures: &[Self], frame: u64) -> Option<usize> {
         if textures.iter().filter(|t| t.mask.is_some()).count() < MASK_TEXTURES_KEPT {
             return None;
@@ -713,6 +721,63 @@ impl Commands {
     }
 }
 
+/// What the glyphs of a run share. Two runs with equal keys and equal [`RunGlyph`]s differ only
+/// by a whole-pixel translation in device space, and so do their quads, because mask quads have
+/// whole-pixel corners.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RunKey {
+    font_id: FontId,
+    size: AtlasSize,
+    line_width: AtlasSize,
+    render_mode: RenderMode,
+    run_hash: u64,
+    foreground: Option<[u8; 3]>,
+}
+
+/// A glyph of a run, placed relative to the run's first glyph.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RunGlyph {
+    glyph_id: u16,
+    subpixel_location: i8,
+    x: i32,
+    y: i32,
+}
+
+/// The quads of a run, drawn again when the run comes back at another whole-pixel position.
+struct CachedRun {
+    key: RunKey,
+    glyphs: Vec<RunGlyph>,
+    /// The whole-pixel position of the run's first glyph when the quads were made.
+    origin: [f32; 2],
+    /// The textures that the quads sample, by index.
+    textures: Vec<u32>,
+    commands: Vec<DrawCommand>,
+    last_frame: u64,
+}
+
+/// The number of frames that a cached run is kept after it was last drawn.
+const CACHED_RUN_FRAMES: u64 = 60;
+/// Runs are cached only while their glyphs lie closer than this to the origin of device space.
+/// Up to there, whole-pixel quad corners and their translations are exact in f32.
+const MAX_CACHED_RUN_POSITION: f32 = 4_194_304.0;
+/// Runs of fewer glyphs are not cached: a run of one glyph costs one lookup, which replaying it
+/// does not save.
+const MIN_CACHED_RUN_GLYPHS: usize = 2;
+/// The most runs that are cached at once, and the most hashes of runs seen once that are kept.
+const MAX_CACHED_RUNS: usize = 1024;
+
+/// Returns the whole pixel left of `x` and the subpixel step of the rest. A rest that rounds to
+/// a whole pixel moves the pixel.
+fn subpixel_position(x: f32) -> (f32, i8) {
+    let mut left = x.floor();
+    let mut subpixel_location = ((x - left) * f32::from(SUBPIXEL_STEPS)).round() as i8;
+    if subpixel_location == SUBPIXEL_STEPS as i8 {
+        left += 1.0;
+        subpixel_location = 0;
+    }
+    (left, subpixel_location)
+}
+
 /// The texture that the previous glyph of a run was drawn from. Placing a glyph does not start
 /// this texture over, because its `last_used` is the current frame and `eviction_candidate`
 /// only picks textures last used in an earlier frame.
@@ -731,6 +796,12 @@ pub struct GlyphAtlas {
     pub glyph_textures: RefCell<Vec<FontTexture>>,
     // Counts the frames drawn, for telling which textures the current one draws from.
     frame: std::cell::Cell<u64>,
+    // Runs drawn recently, by the hash of their key and glyphs. Emptied whenever a glyph is
+    // removed or a texture changes index.
+    runs: RefCell<std::collections::HashMap<u64, CachedRun, foldhash::fast::FixedState>>,
+    // The hashes of runs drawn once. A run is cached when it is drawn again, so that its quads are
+    // not copied for text drawn once.
+    seen_runs: RefCell<std::collections::HashSet<u64, foldhash::fast::FixedState>>,
     texture_flags: ImageFlags,
     #[cfg(feature = "swash")]
     swash_scale_context: Rc<RefCell<swash::scale::ScaleContext>>,
@@ -754,6 +825,8 @@ impl GlyphAtlas {
             glyph_textures: RefCell::default(),
             texture_flags,
             frame: std::cell::Cell::new(0),
+            runs: RefCell::default(),
+            seen_runs: RefCell::default(),
             #[cfg(feature = "swash")]
             swash_scale_context: (**_text_context).borrow().swash_scale_context(),
         }
@@ -777,12 +850,13 @@ impl GlyphAtlas {
         font_id: FontId,
         font: &Font,
         font_face: &font::FontFaceRef<'_>,
-        mut glyphs: impl Iterator<Item = PositionedGlyph>,
+        glyphs: impl ExactSizeIterator<Item = PositionedGlyph> + Clone,
         font_size: f32,
         line_width: f32,
         mode: RenderMode,
         normalized_coords: &[i16],
         foreground: Option<[u8; 3]>,
+        cache_run: bool,
     ) -> Result<GlyphDrawCommands, ErrorKind> {
         // The atlas keys sizes and widths in steps. Every glyph is rasterized
         // and placed at the size and width of its key: a key then stands for one image, whichever
@@ -795,12 +869,57 @@ impl GlyphAtlas {
         let line_width_offset = (width.pixels() / 2.0).ceil();
         let run_hash = run_hash(normalized_coords, canvas.device_px_ratio);
 
+        let key = RunKey {
+            font_id,
+            size,
+            line_width: width,
+            render_mode: mode,
+            run_hash,
+            foreground,
+        };
+        let cached = cache_run && glyphs.len() >= MIN_CACHED_RUN_GLYPHS;
+        let origin = glyphs
+            .clone()
+            .next()
+            .filter(|_| cached)
+            .map_or([0.0; 2], |glyph| [subpixel_position(glyph.x).0, glyph.y.round()]);
+        // None for a glyph too far out to be cached.
+        let run_glyphs = glyphs.clone().map(|glyph| {
+            let (left, subpixel_location) = subpixel_position(glyph.x);
+            let top = glyph.y.round();
+            (left.abs() < MAX_CACHED_RUN_POSITION && top.abs() < MAX_CACHED_RUN_POSITION).then(|| RunGlyph {
+                glyph_id: glyph.glyph_id,
+                subpixel_location,
+                x: (left - origin[0]) as i32,
+                y: (top - origin[1]) as i32,
+            })
+        });
+        let hash = cached
+            .then(|| {
+                use std::hash::{BuildHasher, Hash, Hasher};
+                let mut hasher = foldhash::fast::FixedState::default().build_hasher();
+                key.hash(&mut hasher);
+                run_glyphs
+                    .clone()
+                    .try_for_each(|glyph| glyph.map(|glyph| glyph.hash(&mut hasher)))
+                    .map(|()| hasher.finish())
+            })
+            .flatten();
+        if let Some(alpha_glyphs) = hash.and_then(|hash| self.replay(hash, key, run_glyphs.clone(), origin)) {
+            return Ok(GlyphDrawCommands {
+                alpha_glyphs,
+                color_glyphs: Vec::new(),
+            });
+        }
+
+        let mut glyphs = glyphs;
         let mut alpha_cmd_map = Commands::default();
         let mut color_cmd_map = Commands::default();
         // The masks of the run's new glyphs, by the texture they are written to.
         let mut masks = FnvHashMap::default();
         let mut run_texture: Option<RunTexture> = None;
         let run_texture = &mut run_texture;
+        let mut used_textures = Vec::new();
 
         let mut add_glyph = |canvas: &mut Canvas<T>,
                              masks: &mut FnvHashMap<ImageId, CoverageMasks>,
@@ -809,12 +928,7 @@ impl GlyphAtlas {
             // The quad is placed at the whole pixel `left` and the glyph drawn the rest of x right
             // of it, in steps of 1/SUBPIXEL_STEPS px; a rest that rounds to a whole pixel moves the
             // quad.
-            let mut left = glyph.x.floor();
-            let mut subpixel_location = ((glyph.x - left) * f32::from(SUBPIXEL_STEPS)).round() as i8;
-            if subpixel_location == SUBPIXEL_STEPS as i8 {
-                left += 1.0;
-                subpixel_location = 0;
-            }
+            let (left, subpixel_location) = subpixel_position(glyph.x);
 
             // Only a glyph drawn in the text's color gets one entry for each color.
             let foreground = foreground.filter(|_| font.uses_text_color(glyph.glyph_id));
@@ -861,9 +975,9 @@ impl GlyphAtlas {
                     .borrow_mut()
                     .get_mut(rendered.texture_index as usize)
                     .map(|texture| {
-                        texture.drawn = true;
-                        if let Some(mask) = &mut texture.mask {
-                            mask.last_used = self.frame.get();
+                        texture.mark_drawn(self.frame.get());
+                        if hash.is_some() && !used_textures.contains(&rendered.texture_index) {
+                            used_textures.push(rendered.texture_index);
                         }
                         let size = texture.atlas.size();
                         let used = RunTexture {
@@ -927,10 +1041,91 @@ impl GlyphAtlas {
         }
         result?;
 
-        Ok(GlyphDrawCommands {
+        let commands = GlyphDrawCommands {
             alpha_glyphs: alpha_cmd_map.finish(),
             color_glyphs: color_cmd_map.finish(),
-        })
+        };
+        // Color quads can have fractional corners, so only runs of masks are cached.
+        if let Some(hash) = hash.filter(|_| commands.color_glyphs.is_empty()) {
+            self.remember(hash, key, run_glyphs, origin, used_textures, &commands.alpha_glyphs);
+        }
+        Ok(commands)
+    }
+
+    /// Returns the cached quads of the run, moved to `origin`, and marks their textures as used.
+    fn replay(
+        &self,
+        hash: u64,
+        key: RunKey,
+        glyphs: impl Iterator<Item = Option<RunGlyph>>,
+        origin: [f32; 2],
+    ) -> Option<Vec<DrawCommand>> {
+        let mut runs = self.runs.borrow_mut();
+        let run = runs
+            .get_mut(&hash)
+            .filter(|run| run.key == key && run.glyphs.iter().copied().map(Some).eq(glyphs))?;
+        run.last_frame = self.frame.get();
+        let mut textures = self.glyph_textures.borrow_mut();
+        for &index in &run.textures {
+            textures[index as usize].mark_drawn(self.frame.get());
+        }
+        let [dx, dy] = [origin[0] - run.origin[0], origin[1] - run.origin[1]];
+        Some(
+            run.commands
+                .iter()
+                .map(|command| DrawCommand {
+                    image_id: command.image_id,
+                    quads: command
+                        .quads
+                        .iter()
+                        .map(|quad| Quad {
+                            x0: quad.x0 + dx,
+                            y0: quad.y0 + dy,
+                            x1: quad.x1 + dx,
+                            y1: quad.y1 + dy,
+                            ..*quad
+                        })
+                        .collect(),
+                })
+                .collect(),
+        )
+    }
+
+    /// Records that the run was drawn, and caches its quads the second time.
+    fn remember(
+        &self,
+        hash: u64,
+        key: RunKey,
+        glyphs: impl Iterator<Item = Option<RunGlyph>>,
+        origin: [f32; 2],
+        textures: Vec<u32>,
+        commands: &[DrawCommand],
+    ) {
+        let mut seen_runs = self.seen_runs.borrow_mut();
+        let mut runs = self.runs.borrow_mut();
+        if seen_runs.remove(&hash) {
+            if let Some(glyphs) = glyphs
+                .collect::<Option<Vec<_>>>()
+                .filter(|_| runs.len() < MAX_CACHED_RUNS)
+            {
+                runs.insert(
+                    hash,
+                    CachedRun {
+                        key,
+                        glyphs,
+                        origin,
+                        textures,
+                        commands: commands.to_vec(),
+                        last_frame: self.frame.get(),
+                    },
+                );
+            }
+        } else {
+            if seen_runs.len() == MAX_CACHED_RUNS {
+                seen_runs.clear();
+            }
+            seen_runs.insert(hash);
+        }
     }
 
     // Reserves a cell in the atlas for the glyph and returns its RenderedGlyph.
@@ -1413,6 +1608,7 @@ impl GlyphAtlas {
         if let Some(index) = victim {
             let texture = &mut glyph_textures[index];
             let mask = texture.mask.as_mut().expect("only mask textures are recycled");
+            self.runs.borrow_mut().clear();
             let mut rendered_glyphs = self.rendered_glyphs.borrow_mut();
             for glyph in mask.glyphs.drain(..) {
                 rendered_glyphs.remove(&glyph);
@@ -1468,7 +1664,14 @@ impl GlyphAtlas {
 
     /// Ends the frame: what the next one draws tells which textures it needs.
     pub(crate) fn end_frame(&self) {
-        self.frame.set(self.frame.get() + 1);
+        let frame = self.frame.get() + 1;
+        self.frame.set(frame);
+        if frame.is_multiple_of(CACHED_RUN_FRAMES) {
+            self.runs
+                .borrow_mut()
+                .retain(|_, run| run.last_frame + CACHED_RUN_FRAMES >= frame);
+            self.seen_runs.borrow_mut().clear();
+        }
     }
 
     /// Ends a frame, after its commands are rendered: keeps the textures a glyph was drawn from
@@ -1498,6 +1701,7 @@ impl GlyphAtlas {
             return !textures.is_empty();
         }
 
+        self.runs.borrow_mut().clear();
         let mut stays = new_indices.iter();
         textures.retain(|texture| {
             let stays = stays.next().is_some_and(Option::is_some);

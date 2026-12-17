@@ -407,6 +407,99 @@ fn the_mask_texture_drawn_from_longest_ago_starts_over() {
     assert_eq!(fill_at(&mut canvas, font, 'a', 82.0), 0, "and then known");
 }
 
+/// A run cached before its texture starts over is made again from its glyphs' new cells.
+#[cfg(not(feature = "swash"))]
+#[test]
+fn a_cached_run_is_made_again_after_its_texture_starts_over() {
+    let (mut canvas, font) = canvas();
+    // Fills a run of two of `letter` at 82 px and returns how many masks the draw queued.
+    let fill_pair = |canvas: &mut TestCanvas, letter: char| {
+        let queued = queued_masks(canvas).len();
+        let paint = Paint::color(Color::black()).with_font_size(82.0);
+        canvas
+            .fill_glyph_run(font, &[], glyphs(&format!("{letter}{letter}")), &paint)
+            .unwrap();
+        queued_masks(canvas).len() - queued
+    };
+    let letters: Vec<char> = ('a'..='z').chain('A'..='Z').collect();
+    for &letter in &letters[..2 * MASK_TEXTURES_KEPT] {
+        for size in sizes() {
+            assert_eq!(fill_at(&mut canvas, font, letter, size), 1);
+        }
+        // The second draw of a run caches it.
+        assert_eq!(fill_pair(&mut canvas, letter), 0);
+        assert_eq!(fill_pair(&mut canvas, letter), 0);
+        canvas.flush_to_output(());
+    }
+    assert_eq!(fill_pair(&mut canvas, 'a'), 1);
+}
+
+/// Returns the image and vertices of each glyph draw that `run` queues.
+fn glyph_draws(canvas: &mut TestCanvas, font: FontId, run: &[PositionedGlyph]) -> Vec<String> {
+    let queued = canvas.commands.len();
+    let paint = Paint::color(Color::black()).with_font_size(17.0);
+    canvas.fill_glyph_run(font, &[], run.iter().cloned(), &paint).unwrap();
+    canvas.commands[queued..]
+        .iter()
+        .filter_map(|command| {
+            let (offset, count) = command.triangles_verts?;
+            Some(format!(
+                "{:?} {:?}",
+                command.image,
+                &canvas.verts[offset..offset + count]
+            ))
+        })
+        .collect()
+}
+
+/// A cached run, drawn at a whole-pixel offset from where it was cached, gives the vertices
+/// that the run gives when it is not cached.
+#[test]
+fn a_cached_run_draws_what_it_draws_uncached() {
+    let (mut canvas, font) = canvas();
+    let run = |dx: f32, dy: f32| {
+        glyphs("Hello, world")
+            .into_iter()
+            .map(|glyph| PositionedGlyph {
+                x: glyph.x * 0.31 + 0.3 + dx,
+                y: glyph.y + 0.6 + dy,
+                ..glyph
+            })
+            .collect::<Vec<_>>()
+    };
+    for [dx, dy] in [[0.0, 0.0], [3.0, 5.0], [-7.0, 0.0], [120.0, -40.0]] {
+        glyph_draws(&mut canvas, font, &run(0.0, 0.0));
+        glyph_draws(&mut canvas, font, &run(0.0, 0.0));
+        assert!(!canvas.glyph_atlas.runs.borrow().is_empty());
+        let cached = glyph_draws(&mut canvas, font, &run(dx, dy));
+        canvas.glyph_atlas.runs.borrow_mut().clear();
+        assert_eq!(
+            cached,
+            glyph_draws(&mut canvas, font, &run(dx, dy)),
+            "offset {dx}, {dy}"
+        );
+    }
+}
+
+/// Drawing a cached run marks its textures as used in the frame, so that placing glyphs later in
+/// the frame does not start them over.
+#[test]
+fn a_cached_run_marks_its_textures_as_used() {
+    let (mut canvas, font) = canvas();
+    let run = glyphs("Hello");
+    glyph_draws(&mut canvas, font, &run);
+    glyph_draws(&mut canvas, font, &run);
+    canvas.flush_to_output(());
+    canvas.flush_to_output(());
+    assert!(!canvas.glyph_atlas.runs.borrow().is_empty());
+    glyph_draws(&mut canvas, font, &run);
+    let frame = canvas.glyph_atlas.frame.get();
+    for texture in canvas.glyph_atlas.glyph_textures.borrow().iter() {
+        assert!(texture.drawn);
+        assert_eq!(texture.mask.as_ref().map(|mask| mask.last_used), Some(frame));
+    }
+}
+
 /// A frame that draws from more textures than the atlas keeps has them all: none of them
 /// starts over under the frame's own draws.
 #[cfg(not(feature = "swash"))]
@@ -645,6 +738,7 @@ fn swash_fill_at_negative_x_uses_the_mask_for_its_subpixel_offset() {
                 RenderMode::Fill,
                 &[],
                 None,
+                false,
             )
             .unwrap();
         let command = &commands.alpha_glyphs[0];
@@ -1134,6 +1228,7 @@ fn a_path_glyphs_mask_does_not_depend_on_where_its_cell_is() {
                                 mode,
                                 &[],
                                 None,
+                                false,
                             )
                             .unwrap();
                         let mut masks = queued_masks(&canvas);
